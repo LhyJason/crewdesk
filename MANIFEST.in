@@ -1,0 +1,30 @@
+# What the sdist carries besides the package (crewdesk/, with the web page
+# and the Windows launcher from package-data), README.md, LICENSE and
+# pyproject.toml (tests/test_packaging.py checks this file):
+# - the published documents: the Chinese README and the design, CLI notes
+#   and troubleshooting documents in English and Chinese. Each is named on
+#   a line of its own; docs/ is never grafted or matched with a wildcard, so
+#   no other file can slip in with them;
+# - the unit tests with every file they read, so that they run from an
+#   unpacked sdist:
+#   tests/      the tests, their helpers and tests/fake_clis (every file in
+#               them, .py or not)
+#   .gitignore  a test reads it
+# - from scripts/, each file named on a line of its own: the smoke scripts
+#   the published documents describe, and scripts/windows/crewdesk-web.cmd,
+#   which a test reads. scripts/ is never grafted or matched with a
+#   wildcard: the development demos kept there are not published.
+# None of this goes into the wheel: it holds the crewdesk package only.
+include README-zh.md
+include docs/DESIGN.md
+include docs/DESIGN-zh.md
+include docs/CLI-NOTES.md
+include docs/CLI-NOTES-zh.md
+include docs/TROUBLESHOOTING.md
+include docs/TROUBLESHOOTING-zh.md
+graft tests
+include scripts/smoke_real.py
+include scripts/smoke_dispatch.py
+include scripts/windows/crewdesk-web.cmd
+include .gitignore
+global-exclude *.py[cod]

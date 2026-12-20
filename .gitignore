@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.env
+
+# crewdesk's data folder, logs and the launcher's token files
+.crewdesk/
+*.log
+*.token
+
+# Editors and local tool settings
+.vscode/
+.idea/
+.claude/

@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>CrewDesk</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+<script src="/i18n.js" defer></script>
+<script src="/logic.js" defer></script>
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <h1>CrewDesk</h1>
+  <span id="conn" class="conn"></span>
+  <span class="spacer"></span>
+  <button id="lang" type="button"></button>
+</header>
+<div id="banner" class="banner" role="alert" hidden></div>
+<div class="layout">
+  <nav class="side">
+    <button id="new-run" type="button" class="primary" data-i18n="newRun"></button>
+    <button id="open-settings" type="button" class="side-link" data-i18n="teamSettings"></button>
+    <div class="runs-head">
+      <h2 data-i18n="runs"></h2>
+      <button id="new-folder" type="button" class="small-btn" data-i18n="newFolder" hidden></button>
+    </div>
+    <p id="groups-problem" class="warn small" role="status" hidden></p>
+    <p id="groups-error" class="error small" role="alert" hidden></p>
+    <ul id="runs" class="runs"></ul>
+    <p id="runs-empty" class="muted" data-i18n="noRuns" hidden></p>
+    <p id="runs-total" class="muted small" hidden></p>
+    <section id="notify" class="notify"></section>
+    <section class="server-box">
+      <button id="stop-server" type="button" class="danger small-btn" data-i18n="stopServer"></button>
+      <p id="server-error" class="error small" role="alert" hidden></p>
+    </section>
+  </nav>
+  <main id="view" class="view"></main>
+</div>
+<noscript>CrewDesk needs JavaScript. / CrewDesk 需要 JavaScript。</noscript>
+</body>
+</html>

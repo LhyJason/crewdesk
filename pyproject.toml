@@ -1,0 +1,49 @@
+[build-system]
+# License as an SPDX expression (PEP 639) needs setuptools 77 or later.
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crewdesk"
+dynamic = ["version"]
+description = "Several AI coding CLIs in one group: an AI dispatcher divides the work, guard rules in code keep it in bounds, and your decisions stay yours."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "LhyJason" }]
+# Standard library only, at run time.
+dependencies = []
+keywords = ["ai", "coding-agents", "cli", "multi-agent", "dispatcher"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development",
+]
+
+[project.urls]
+Homepage = "https://github.com/LhyJason/crewdesk"
+Repository = "https://github.com/LhyJason/crewdesk"
+Documentation = "https://github.com/LhyJason/crewdesk/blob/main/docs/DESIGN.md"
+Issues = "https://github.com/LhyJason/crewdesk/issues"
+
+[project.scripts]
+crewdesk = "crewdesk.cli:main"
+
+[tool.setuptools.dynamic]
+# One place for the version: crewdesk/__init__.py.
+version = { attr = "crewdesk.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["crewdesk", "crewdesk.*"]
+
+[tool.setuptools.package-data]
+# The web page, and the Windows launcher that install-shortcut copies out.
+crewdesk = ["web/*", "windows/*"]
