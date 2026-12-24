@@ -51,7 +51,7 @@ def pyproject():
 
 class VersionTest(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(crewdesk.__version__, "0.1.0")
+        self.assertEqual(crewdesk.__version__, "0.1.1")
 
     def test_version_option(self):
         out = io.StringIO()
@@ -64,7 +64,7 @@ class VersionTest(unittest.TestCase):
         done = subprocess.run([sys.executable, "-m", "crewdesk", "--version"], cwd=ROOT,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.decode().strip(), "crewdesk 0.1.0")
+        self.assertEqual(done.stdout.decode().strip(), "crewdesk 0.1.1")
 
     def test_main_works_as_an_entry_point(self):
         # A console script calls main() with no arguments.
@@ -542,6 +542,119 @@ class LauncherKeyFileTest(TempDirTestCase):
         for name in ("another name", "not a key file", "outside", "another folder", "deeper"):
             self.assertTrue(os.path.exists(paths[name]), name)
         self.assertTrue(os.path.isdir(folder))
+
+
+class LauncherProbeTest(unittest.TestCase):
+    """The launcher bypasses system proxies, tries localhost then 127.0.0.1,
+    and reports the last probe error without leaking the token."""
+
+    def setUp(self):
+        self.text = read_bytes(LAUNCHER).decode("utf-8-sig")
+
+    def test_probe_helpers_bypass_proxy_and_fallback(self):
+        self.assertIn("[System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy",
+                      self.text)
+        self.assertIn('$ProbeHosts = @("localhost", "127.0.0.1")', self.text)
+        session = ps_function(self.text, "New-DirectWebSession")
+        self.assertIn("System.Net.WebProxy", session)
+        fmt = ps_function(self.text, "Format-ProbeError")
+        self.assertIn("[redacted]", fmt)
+        self.assertIn("$Secret", fmt)
+        for name in ("Test-Token", "Get-TokenState", "Test-CrewdeskPage"):
+            fn = ps_function(self.text, name)
+            self.assertIn("-WebSession (New-DirectWebSession)", fn, name)
+        for name in ("Test-Token", "Get-TokenState", "Test-PortInUse"):
+            fn = ps_function(self.text, name)
+            self.assertIn("foreach ($h in $ProbeHosts)", fn, name)
+        self.assertIn("最后一次探测错误 / Last probe error:", self.text)
+
+    def test_powershell_probe_success_unauthorized_and_closed(self):
+        found = powershell_for_tests()
+        if found is None:
+            self.skipTest("no Windows PowerShell here")
+        import http.server
+        import threading
+
+        exe, windows_path = found
+        good_token = "secret-probe-token-1234567890abcd"
+        bad_token = "wrong-probe-token-1234567890abcde"
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/api/session" and self.headers.get("X-Crewdesk-Token") == good_token:
+                    self.send_response(200)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                else:
+                    self.send_response(401)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def run_probe(token):
+            lines = [
+                "$ErrorActionPreference = 'Stop'",
+                "$ProgressPreference = 'SilentlyContinue'",
+                "[System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy",
+                f"$Port = {port}",
+                '$ProbeHosts = @("localhost", "127.0.0.1")',
+                f'$script:Base = "http://localhost:{port}"',
+                '$script:LastProbeError = ""',
+                "$errors = $null",
+                "$ast = [System.Management.Automation.Language.Parser]::ParseFile("
+                f"{shortcut.ps_quote(windows_path(LAUNCHER))}, [ref]$null, [ref]$errors)",
+                "foreach ($f in $ast.FindAll({ param($n) $n -is "
+                "[System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {",
+                "    if ($f.Name -in @('New-DirectWebSession', 'Format-ProbeError', 'Test-Token')) "
+                "{ Invoke-Expression $f.Extent.Text }",
+                "}",
+                f"$ok = Test-Token {shortcut.ps_quote(token)}",
+                "'OK=' + $ok",
+                "'BASE=' + $script:Base",
+                "'ERR=' + $script:LastProbeError",
+            ]
+            encoded = base64.b64encode("\n".join(lines).encode("utf-16-le")).decode("ascii")
+            done = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, timeout=120,
+                                  cwd="/mnt/c" if os.path.isdir("/mnt/c") else None)
+            output = done.stdout.decode("utf-8", errors="replace")
+            self.assertEqual(done.returncode, 0, output + done.stderr.decode("utf-8", "replace"))
+            result = {}
+            for line in output.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    result[k.strip()] = v.strip()
+            return result
+
+        try:
+            ok_res = run_probe(good_token)
+            self.assertEqual(ok_res.get("OK"), "True", ok_res)
+            self.assertIn(ok_res.get("BASE"), (f"http://localhost:{port}", f"http://127.0.0.1:{port}"))
+            self.assertEqual(ok_res.get("ERR"), "", ok_res)
+
+            bad_res = run_probe(bad_token)
+            self.assertEqual(bad_res.get("OK"), "False", bad_res)
+            self.assertIn("401", bad_res.get("ERR", ""), bad_res)
+            self.assertNotIn(bad_token, bad_res.get("ERR", ""), bad_res)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        closed_res = run_probe(good_token)
+        self.assertEqual(closed_res.get("OK"), "False", closed_res)
+        self.assertIn("localhost:", closed_res.get("ERR", ""), closed_res)
+        self.assertIn("127.0.0.1:", closed_res.get("ERR", ""), closed_res)
+        self.assertNotIn(good_token, closed_res.get("ERR", ""), closed_res)
 
 
 FAKE_CREWDESK = """\

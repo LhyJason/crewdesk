@@ -26,10 +26,12 @@ What a start does:
    with no window (its output goes to serve.log in the data folder in WSL,
    ~/.crewdesk/serve.log by default; the server never prints a key it was
    handed, so the log holds none), and waits until the server answers with
-   that key on http://localhost:PORT.
+   that key on http://localhost:PORT (falling back to http://127.0.0.1:PORT,
+   bypassing the system proxy).
 5. It keeps the key in %LOCALAPPDATA%\crewdesk\serve-PORT.token (so that the
    next start can reuse the running server) and opens
-   http://localhost:PORT/#token=KEY.
+   http://localhost:PORT/#token=KEY (or http://127.0.0.1:PORT/#token=KEY if
+   only 127.0.0.1 answered).
 
 The key file is removed when the server stops: by crewdesk-wsl.sh when
 crewdesk serve exits (the page's stop button, Ctrl-C, SIGTERM, an error), by
@@ -83,11 +85,14 @@ param(
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
+[System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy
 
 $Here = $PSScriptRoot
 $AppDir = Join-Path $env:LOCALAPPDATA "crewdesk"
 $TokenFile = Join-Path $AppDir ("serve-" + $Port + ".token")
-$Base = "http://localhost:$Port"
+$ProbeHosts = @("localhost", "127.0.0.1")
+$script:Base = "http://localhost:$Port"
+$script:LastProbeError = ""
 $Marker = "crewdesk-launcher: "
 $script:DistroName = $Distro
 $script:LogPath = ""
@@ -203,51 +208,109 @@ function Get-MarkerValues([string]$Output, [string]$Key) {
     return ,$values
 }
 
-function Test-Token([string]$Key) {
-    try {
-        $answer = Invoke-WebRequest -UseBasicParsing -Uri "$Base/api/session" -TimeoutSec 2 `
-            -Headers @{ "X-Crewdesk-Token" = $Key }
-        return ($answer.StatusCode -eq 200)
-    } catch {
-        return $false
+function New-DirectWebSession {
+    # Bypass any system proxy or PAC script for local probes (PowerShell 5.1
+    # Invoke-WebRequest has no -NoProxy).
+    $session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+    $session.Proxy = New-Object System.Net.WebProxy
+    return $session
+}
+
+function Format-ProbeError($Record, [string]$Secret = "") {
+    $ex = $Record.Exception
+    while ($ex.InnerException) { $ex = $ex.InnerException }
+    $code = ""
+    if ($Record.Exception -is [System.Net.WebException] -and $Record.Exception.Response) {
+        try {
+            $status = [int]$Record.Exception.Response.StatusCode
+            if ($status -gt 0) { $code = "HTTP $status " }
+        } catch { }
     }
+    $msg = ($code + $ex.Message) -replace '\s+', ' '
+    if ($Secret) { $msg = $msg.Replace($Secret, "[redacted]") }
+    return $msg.Trim()
+}
+
+function Test-Token([string]$Key) {
+    $errors = @()
+    foreach ($h in $ProbeHosts) {
+        $url = "http://${h}:$Port"
+        try {
+            $answer = Invoke-WebRequest -UseBasicParsing -Uri "$url/api/session" `
+                -WebSession (New-DirectWebSession) -TimeoutSec 2 `
+                -Headers @{ "X-Crewdesk-Token" = $Key }
+            if ($answer.StatusCode -eq 200) {
+                $script:Base = $url
+                $script:LastProbeError = ""
+                return $true
+            }
+            $errors += "${h}: HTTP $($answer.StatusCode)"
+        } catch {
+            $errors += "${h}: " + (Format-ProbeError $_ $Key)
+        }
+    }
+    $script:LastProbeError = ($errors -join "; ")
+    return $false
 }
 
 function Get-TokenState([string]$Key) {
     # "valid": the server answers 200 with this key. "stale": it answers with
     # another status (a server with another key), or nothing listens on the
     # port. "unknown": no answer in time (a busy server keeps its key file).
-    try {
-        $answer = Invoke-WebRequest -UseBasicParsing -Uri "$Base/api/session" -TimeoutSec 2 `
-            -Headers @{ "X-Crewdesk-Token" = $Key }
-        if ($answer.StatusCode -eq 200) { return "valid" }
-        return "stale"
-    } catch [System.Net.WebException] {
-        if ($_.Exception.Response) { return "stale" }
-        if ($_.Exception.Status -eq [System.Net.WebExceptionStatus]::ConnectFailure) { return "stale" }
-        return "unknown"
-    } catch {
-        return "unknown"
+    $sawResponse = $false
+    $sawConnectFailure = $false
+    $sawUnknown = $false
+    foreach ($h in $ProbeHosts) {
+        $url = "http://${h}:$Port"
+        try {
+            $answer = Invoke-WebRequest -UseBasicParsing -Uri "$url/api/session" `
+                -WebSession (New-DirectWebSession) -TimeoutSec 2 `
+                -Headers @{ "X-Crewdesk-Token" = $Key }
+            if ($answer.StatusCode -eq 200) {
+                $script:Base = $url
+                return "valid"
+            }
+            $sawResponse = $true
+        } catch [System.Net.WebException] {
+            if ($_.Exception.Response) {
+                $sawResponse = $true
+            } elseif ($_.Exception.Status -eq [System.Net.WebExceptionStatus]::ConnectFailure) {
+                $sawConnectFailure = $true
+            } else {
+                $sawUnknown = $true
+            }
+        } catch {
+            $sawUnknown = $true
+        }
     }
+    if ($sawResponse) { return "stale" }
+    if ($sawUnknown) { return "unknown" }
+    if ($sawConnectFailure) { return "stale" }
+    return "unknown"
 }
 
 function Test-PortInUse {
-    $client = New-Object System.Net.Sockets.TcpClient
-    try {
-        $wait = $client.BeginConnect("localhost", $Port, $null, $null)
-        if (-not $wait.AsyncWaitHandle.WaitOne(1500)) { return $false }
-        $client.EndConnect($wait)
-        return $true
-    } catch {
-        return $false
-    } finally {
-        $client.Close()
+    foreach ($h in $ProbeHosts) {
+        $client = New-Object System.Net.Sockets.TcpClient
+        try {
+            $wait = $client.BeginConnect($h, $Port, $null, $null)
+            if ($wait.AsyncWaitHandle.WaitOne(1500)) {
+                $client.EndConnect($wait)
+                $script:Base = "http://${h}:$Port"
+                return $true
+            }
+        } catch {
+        } finally {
+            $client.Close()
+        }
     }
+    return $false
 }
 
 function Test-CrewdeskPage {
     try {
-        $answer = Invoke-WebRequest -UseBasicParsing -Uri "$Base/" -TimeoutSec 2
+        $answer = Invoke-WebRequest -UseBasicParsing -Uri "$script:Base/" `
+            -WebSession (New-DirectWebSession) -TimeoutSec 2
         # -match ignores letter case: pages that still say "crewdesk" count too.
         return ($answer.Content -match "<title>CrewDesk</title>")
     } catch {
@@ -348,7 +411,7 @@ function Find-Browser {
 }
 
 function Open-Page([string]$Key) {
-    $page = "$Base/#token=$Key"
+    $page = "$script:Base/#token=$Key"
     if ($NoBrowser) {
         Write-Host "CrewDesk is running. Open $page in your browser."
         return
@@ -501,9 +564,13 @@ try {
         } elseif ($exited) {
             $reason = "crewdesk serve 启动后就退出了。`ncrewdesk serve stopped right after it started."
         } else {
-            $reason = ("crewdesk serve 在 $WaitSeconds 秒内没有从 $Base 答话，已经停掉它。开着 VPN 时 WSL 的端口转发可能不通；" +
-                "也可以用 -WaitSeconds 多等一会。`ncrewdesk serve did not answer on $Base within $WaitSeconds s, so it was " +
-                "stopped. A VPN can break WSL's port forwarding; -WaitSeconds waits longer.")
+            $probeNote = ""
+            if ($script:LastProbeError) {
+                $probeNote = "`n`n最后一次探测错误 / Last probe error:`n" + $script:LastProbeError
+            }
+            $reason = ("crewdesk serve 在 $WaitSeconds 秒内没有从 http://localhost:$Port 或 http://127.0.0.1:$Port 答话，已经停掉它。开着 VPN 或系统代理时 WSL 的端口转发可能不通；" +
+                "也可以用 -WaitSeconds 多等一会。`ncrewdesk serve did not answer on http://localhost:$Port or http://127.0.0.1:$Port within $WaitSeconds s, so it was " +
+                "stopped. A VPN or proxy can break WSL's port forwarding; -WaitSeconds waits longer." + $probeNote)
         }
         Stop-WithMessage ("CrewDesk 没能启动（WSL：" + (Get-DistroText) + "）。`nCrewDesk did not start.`n`n" + $reason +
             "`n`n日志 / Log:`n" + (Get-LogText) + "`n`n" + $tail)

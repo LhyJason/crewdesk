@@ -379,7 +379,7 @@ text of each, and what it means:
 | "CrewDesk did not start." with "Port 8787 is in use." | The server could not listen on the port. | As for a port in use above. |
 | "CrewDesk did not start." with "CrewDesk was not found in WSL." | As "No crewdesk command" above. | As above. |
 | "CrewDesk did not start." with "crewdesk serve stopped right after it started." | The server exited at once. | Read the log lines shown in the message, or `serve.log`. |
-| "CrewDesk did not start." with "crewdesk serve did not answer on http://localhost:8787 within 30 s, so it was stopped." | Either the server was slow, or it ran but Windows could not reach it (for example a VPN). | Try again with `-WaitSeconds 60`. If the log shows the server listening, treat it as a forwarding problem, as above. |
+| "CrewDesk did not start." with "crewdesk serve did not answer on http://localhost:8787 or http://127.0.0.1:8787 within 30 s, so it was stopped." | Either the server was slow, or it ran but Windows could not reach it (for example a VPN). The launcher bypasses the Windows system proxy, tries both `localhost` and `127.0.0.1`, and includes the last probe error (with no token) in the message box. | Try again with `-WaitSeconds 60`. If the log shows the server listening, use the probe error and treat it as a forwarding problem, as above. |
 | "Stopping CrewDesk did not work." | `-Stop` asked the server to stop, but it was still running after about 70 s. | Try `-Stop` again; as a last resort `wsl --shutdown` (below). |
 | "The CrewDesk launcher failed:" | An unexpected error in the launcher. | The message includes the error text and the log path. |
 

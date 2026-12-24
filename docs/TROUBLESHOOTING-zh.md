@@ -314,7 +314,7 @@ tail -n 50 ~/.crewdesk/serve.log
 | "CrewDesk 没能启动"，并说"端口 8787 被占用。" | 服务没能监听这个端口。 | 同上面的端口被占。 |
 | "CrewDesk 没能启动"，并说"WSL 里找不到 CrewDesk。" | 同上面的找不到 crewdesk 命令。 | 同上。 |
 | "CrewDesk 没能启动"，并说"crewdesk serve 启动后就退出了。" | 服务一起来就退出了。 | 看提示里附的日志末尾，或者看 `serve.log`。 |
-| "CrewDesk 没能启动"，并说"crewdesk serve 在 30 秒内没有从 http://localhost:8787 答话，已经停掉它。" | 要么服务起得慢，要么它起来了但 Windows 连不上（比如 VPN）。 | 加 `-WaitSeconds 60` 再试。日志里显示服务已经在监听的话，按上面的转发问题处理。 |
+| "CrewDesk 没能启动"，并说"crewdesk serve 在 30 秒内没有从 http://localhost:8787 或 http://127.0.0.1:8787 答话，已经停掉它。" | 要么服务起得慢，要么它起来了但 Windows 连不上（比如 VPN）。启动器已绕过 Windows 系统代理，并依次探测 `localhost` 与 `127.0.0.1`；弹窗末尾会附上最后一次探测错误（不含令牌）。 | 加 `-WaitSeconds 60` 再试。日志里显示服务已经在监听的话，结合弹窗里的探测错误按上面的转发问题处理。 |
 | "停止 CrewDesk 没有成功" | `-Stop` 让服务停下，约 70 秒后它还在运行。 | 再试一次 `-Stop`；实在不行用 `wsl --shutdown`（见下）。 |
 | "CrewDesk 启动器出错" | 启动器里出了意料之外的错。 | 提示里有错误原文和日志位置。 |
 

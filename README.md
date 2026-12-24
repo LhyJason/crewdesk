@@ -4,7 +4,7 @@ Put the AI coding CLIs you already use into one group: an AI dispatcher divides 
 
 [中文说明](https://github.com/LhyJason/crewdesk/blob/main/README-zh.md)
 
-> **0.1.0 is an early preview.** It has been verified only on Linux / WSL2. Expect rough edges, and read "Platform support" and "Security, privacy and credentials" below before you start.
+> **0.1.1 is an early preview.** It has been verified only on Linux / WSL2. Expect rough edges, and read "Platform support" and "Security, privacy and credentials" below before you start.
 
 ## What it is
 
