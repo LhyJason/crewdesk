@@ -587,5 +587,82 @@ class StopCommandTests(StepsCase):
         self.assertIn("end a waiting or interrupted run", help_text)
 
 
+class PauseEofTests(CliTestCase):
+    def test_eof_at_note_prompt_keeps_choice_and_answers(self):
+        # Choice pause: "approve" followed by EOF at NOTE_PROMPT proceeds with note=None.
+        self.dispatcher.add(assign("ann", "edit", "write", "implement"),
+                            assign("cat", "read", "review", "review it"), finish())
+        code, out = self.crewdesk("run", "--yes", "--project", self.workdir, "task",
+                                  typist=Typist("approve"))
+        self.assertEqual(code, cli.EXIT_OK, out)
+        state = replay_file(os.path.join(self.home, "runs", self.only_run() + ".jsonl"))
+        self.assertEqual(state.status, "finished")
+        self.assertEqual(len(self.members["ann-tool"].turns), 1)
+
+    def test_eof_at_question_note_prompt_continues(self):
+        self.dispatcher.add(ask(), finish())
+        code, out = self.crewdesk("run", "--yes", "--project", self.workdir, "task",
+                                  typist=Typist("1"))
+        self.assertEqual(code, cli.EXIT_OK, out)
+        state = replay_file(os.path.join(self.home, "runs", self.only_run() + ".jsonl"))
+        self.assertEqual(state.status, "finished")
+
+    def test_keyboard_interrupt_at_note_prompt_keeps_pause(self):
+        prompts = []
+
+        def interrupt_on_note(prompt):
+            prompts.append(prompt)
+            if len(prompts) > 3:
+                raise AssertionError(f"unexpected prompt loop: {prompts}")
+            if prompt == cli.NOTE_PROMPT:
+                raise KeyboardInterrupt()
+            return "approve"
+
+        self.dispatcher.add(assign("ann", "edit", "write", "implement"))
+        code, out = self.crewdesk("run", "--yes", "--project", self.workdir, "task",
+                                  typist=interrupt_on_note)
+        self.assertEqual(code, cli.EXIT_WAITING, out)
+        self.assertEqual(prompts, [cli.CHOICE_PROMPT, cli.NOTE_PROMPT])
+        state = replay_file(os.path.join(self.home, "runs", self.only_run() + ".jsonl"))
+        self.assertEqual(state.status, "waiting")
+        self.assertEqual(len(self.members["ann-tool"].turns), 0)
+
+
+class ReviewFlagTests(CliTestCase):
+    def test_review_flag_does_not_eat_task_and_enforces_review(self):
+        self.dispatcher.add(assign("ann", "edit", "write", "fix"),
+                            finish("done"), finish("still no review"))
+        with open(os.path.join(self.home, "settings.json"), "w", encoding="utf-8") as f:
+            json.dump(dict(SETTINGS, guards={"write_approval": "off"}), f)
+        code, out = self.crewdesk("run", "--project", self.workdir, "--review", "fix bug",
+                                  typist=Typist("approve"))
+        self.assertEqual(code, cli.EXIT_OK, out)
+        self.assertIn('Review required before finishing: by any independent member (role "review")',
+                      out)
+        state = replay_file(os.path.join(self.home, "runs", self.only_run() + ".jsonl"))
+        self.assertEqual(state.request, "fix bug")
+        self.assertTrue(state.review_required)
+        self.assertIsNone(state.review_by)
+        self.assertTrue(state.report_check_approved)
+
+    def test_reviewer_flag_sets_member_and_rejects_unknown(self):
+        code, out = self.crewdesk("run", "--project", self.workdir, "--reviewer", "nobody",
+                                  "fix bug")
+        self.assertEqual(code, cli.EXIT_USAGE, out)
+        self.assertIn("unknown member 'nobody'", out)
+        self.dispatcher.add(assign("ann", "edit", "write", "fix"),
+                            assign("cat", "read", "review", "review it"), finish("done"))
+        with open(os.path.join(self.home, "settings.json"), "w", encoding="utf-8") as f:
+            json.dump(dict(SETTINGS, guards={"write_approval": "off"}), f)
+        code, out = self.crewdesk("run", "--project", self.workdir, "--reviewer", "cat",
+                                  "fix bug")
+        self.assertEqual(code, cli.EXIT_OK, out)
+        self.assertIn('Review required before finishing: by cat (role "review")', out)
+        state = replay_file(os.path.join(self.home, "runs", self.only_run() + ".jsonl"))
+        self.assertEqual(state.request, "fix bug")
+        self.assertTrue(state.review_required)
+        self.assertEqual(state.review_by, "cat")
+
+
 if __name__ == "__main__":
     unittest.main()

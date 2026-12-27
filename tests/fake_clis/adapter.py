@@ -136,7 +136,9 @@ class FakeCliAdapter(Adapter):
         parts = []
         if proc.incomplete_last_line:
             parts.append("output ended with an incomplete line")
-        if proc.killed:
+        if getattr(proc, "stopped", False):
+            parts.append("the process was stopped")
+        elif proc.killed:
             parts.append("the process was stopped because it did not exit")
         if ignored:
             parts.append(f"{len(ignored)} unrecognised line(s), last: {ignored[-1]!r}")

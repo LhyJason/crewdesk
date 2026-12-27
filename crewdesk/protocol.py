@@ -353,6 +353,7 @@ class Turn:
     model: Optional[str] = None
     effort: Optional[str] = None
     resume_session: Optional[str] = None
+    timeout_seconds: Optional[float] = None
 
     def __post_init__(self) -> None:
         check_id(self.member, "turn.member")
@@ -365,6 +366,8 @@ class Turn:
         _check_opt_str(self.model, "turn.model")
         _check_opt_str(self.effort, "turn.effort")
         _check_opt_str(self.resume_session, "turn.resume_session")
+        if self.timeout_seconds is not None:
+            _check_number(self.timeout_seconds, "turn.timeout_seconds", positive=True)
 
     def to_json(self) -> JsonDict:
         out: JsonDict = {
@@ -377,11 +380,14 @@ class Turn:
             value = getattr(self, key)
             if value is not None:
                 out[key] = value
+        if self.timeout_seconds is not None:
+            out["timeout_seconds"] = self.timeout_seconds
         return out
 
     @classmethod
     def from_json(cls, obj: Any, where: str = "turn") -> "Turn":
         f = _Fields(obj, where)
+        timeout = f.raw("timeout_seconds", required=False)
         turn = cls(
             member=check_id(f.raw("member"), f.path("member")),
             brief=f.str("brief"),
@@ -391,6 +397,9 @@ class Turn:
             model=f.str("model", required=False),
             effort=f.str("effort", required=False),
             resume_session=f.str("resume_session", required=False),
+            timeout_seconds=(None if timeout is None
+                             else _check_number(timeout, f.path("timeout_seconds"),
+                                                positive=True)),
         )
         f.done()
         return turn
@@ -1050,6 +1059,10 @@ WRITE_APPROVAL_MODES = ("first", "every", "off")
 FINISH_CHECK_MODES = ("ask", "warn")
 # About ten times what the dispatcher sees of one result (max_result_chars).
 DEFAULT_MAX_ATTACH_CHARS = 60000
+DEFAULT_DISPATCHER_TIMEOUT_SECONDS = 300
+DEFAULT_WORK_TIMEOUT_SECONDS = 3600
+DEFAULT_MAX_DISPATCHER_TURN_STEPS = 30
+DEFAULT_MAX_WORK_TURN_STEPS = 150
 
 
 @dataclass(frozen=True)
@@ -1068,6 +1081,14 @@ class GuardSettings:
     # Attached replies (decision "attach") larger than this in all are
     # rejected back to the dispatcher, never cut.
     max_attach_chars: int = DEFAULT_MAX_ATTACH_CHARS
+    # Per-turn total timeouts (seconds; None disables the cap). Dispatcher
+    # turns (normal dispatch, debate judge, split proposal) use
+    # dispatcher_timeout_seconds; member work turns use work_timeout_seconds.
+    dispatcher_timeout_seconds: Optional[float] = DEFAULT_DISPATCHER_TIMEOUT_SECONDS
+    work_timeout_seconds: Optional[float] = DEFAULT_WORK_TIMEOUT_SECONDS
+    # Per-turn internal StepEvent circuit breakers (None disables the cap).
+    max_dispatcher_turn_steps: Optional[int] = DEFAULT_MAX_DISPATCHER_TURN_STEPS
+    max_work_turn_steps: Optional[int] = DEFAULT_MAX_WORK_TURN_STEPS
 
     def __post_init__(self) -> None:
         where = "guards"
@@ -1085,6 +1106,14 @@ class GuardSettings:
             raise ProtocolError(f"{where}.finish_check: expected one of "
                                 f"{', '.join(FINISH_CHECK_MODES)}, got {self.finish_check!r}")
         _check_int(self.max_attach_chars, f"{where}.max_attach_chars", minimum=200)
+        for key in ("dispatcher_timeout_seconds", "work_timeout_seconds"):
+            value = getattr(self, key)
+            if value is not None:
+                _check_number(value, f"{where}.{key}", positive=True)
+        for key in ("max_dispatcher_turn_steps", "max_work_turn_steps"):
+            value = getattr(self, key)
+            if value is not None:
+                _check_int(value, f"{where}.{key}", minimum=1)
 
     def to_json(self) -> JsonDict:
         return {
@@ -1097,6 +1126,10 @@ class GuardSettings:
             "identical_assignments": self.identical_assignments,
             "finish_check": self.finish_check,
             "max_attach_chars": self.max_attach_chars,
+            "dispatcher_timeout_seconds": self.dispatcher_timeout_seconds,
+            "work_timeout_seconds": self.work_timeout_seconds,
+            "max_dispatcher_turn_steps": self.max_dispatcher_turn_steps,
+            "max_work_turn_steps": self.max_work_turn_steps,
         }
 
     @classmethod
@@ -1115,6 +1148,20 @@ class GuardSettings:
         if "max_total_usd" in values:
             values["max_total_usd"] = _check_number(values["max_total_usd"],
                                                     f.path("max_total_usd"), positive=True)
+        for key in ("dispatcher_timeout_seconds", "work_timeout_seconds"):
+            value = f.raw(key, required=False)
+            if key in f.obj:
+                values[key] = (None if value is None
+                               else _check_number(value, f.path(key), positive=True))
+            else:
+                values[key] = getattr(defaults, key)
+        for key in ("max_dispatcher_turn_steps", "max_work_turn_steps"):
+            value = f.raw(key, required=False)
+            if key in f.obj:
+                values[key] = (None if value is None
+                               else _check_int(value, f.path(key), minimum=1))
+            else:
+                values[key] = getattr(defaults, key)
         f.done()
         return cls(**values)
 
@@ -1403,12 +1450,15 @@ def _validate_direct(f: _Fields) -> None:
     or neither."""
     to = f.raw("to", required=False)
     level = f.raw("level", required=False)
-    if to is None and level is None:
+    role = f.raw("role", required=False)
+    if to is None and level is None and role is None:
         return
     if to is None or level is None:
         raise ProtocolError(f"{f.where}: give \"to\" and \"level\" together")
     check_id(to, f.path("to"))
     _check_enum(level, Level, f.path("level"))
+    if role is not None:
+        _check_str(role, f.path("role"))
 
 
 def _validate_part(f: _Fields) -> None:
@@ -1478,16 +1528,20 @@ def _validate_mode_fields(f: _Fields, mode: str) -> None:
 
 
 def _validate_message_fields(f: _Fields) -> str:
-    """``to``/``level`` of a direct assignment, or the mode and its fields."""
+    """``to``/``level`` (and optional ``role``) of a direct assignment, or
+    the mode and its fields."""
     mode = f.raw("mode", required=False)
     if mode is None or mode == "normal":
-        to = f.raw("to", required=False)
-        if to is not None or f.raw("level", required=False) is not None:
+        if (f.raw("to", required=False) is not None
+                or f.raw("level", required=False) is not None
+                or f.raw("role", required=False) is not None):
             _validate_direct(f)
         for key in ("members", "comparer", "split", "parts"):
             if f.raw(key, required=False) is not None:
                 raise ProtocolError(f"{f.path(key)}: only for a debate, race or split")
         return "normal"
+    if f.raw("role", required=False) is not None:
+        raise ProtocolError(f"{f.path('role')}: only for a direct assignment")
     _check_choice_of(mode, MESSAGE_MODES, f.path("mode"))
     _validate_mode_fields(f, mode)
     return mode
@@ -1501,6 +1555,16 @@ def _validate_run_started(f: _Fields) -> None:
     mode = _validate_message_fields(f)
     if (f.raw("to", required=False) is not None or mode != "normal") and not request.strip():
         raise ProtocolError(f"{f.path('request')}: a direct assignment or a {mode} needs a text")
+    # Structured review requirement: true (any independent member) or a member id.
+    review = f.raw("review", required=False)
+    if review is not None:
+        if isinstance(review, bool):
+            pass
+        elif isinstance(review, str):
+            check_id(review, f.path("review"))
+        else:
+            raise ProtocolError(f"{f.path('review')}: expected true, false or a member id, "
+                                f"got {_type_name(review)}")
 
 
 def _validate_user_message(f: _Fields) -> None:
@@ -1728,6 +1792,9 @@ def _validate_check_fact(f: _Fields) -> None:
     nothing = f.raw("checked_nothing", required=False)
     if nothing is not None:
         _check_bool(nothing, f.path("checked_nothing"))
+    no_tool = f.raw("no_tool_activity", required=False)
+    if no_tool is not None:
+        _check_bool(no_tool, f.path("no_tool_activity"))
     f.str("error", required=False, nonempty=False)
 
 

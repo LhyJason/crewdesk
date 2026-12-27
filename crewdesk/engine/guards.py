@@ -19,9 +19,8 @@ everything else.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from crewdesk.engine.kept import (
     attach_name,
@@ -43,8 +42,10 @@ from crewdesk.protocol import (
     JsonDict,
     Level,
     Member,
+    ProtocolError,
     Rule,
     RunConfig,
+    check_id,
     kept_name_key,
     kept_name_problem,
 )
@@ -561,8 +562,9 @@ def check_assign(state: RunState, ctx: GuardContext, decision: AssignDecision,
         need = g.identical_assignments - 1
         recent = state.work()[-need:]
         key = _decision_key(decision.to_json())
-        if len(recent) == need and all(a.decision is not None and _decision_key(a.decision) == key
-                                       for a in recent):
+        if len(recent) == need and all(
+                not a.interrupted and a.decision is not None and _decision_key(a.decision) == key
+                for a in recent):
             return _pause(Rule.ANTI_LOOP, f"this would be the same assignment to {member.id!r} "
                           f"{g.identical_assignments} times in a row",
                           (Choice.APPROVE, Choice.BACK, Choice.STOP))
@@ -722,44 +724,72 @@ def open_parts(state: RunState) -> List[JsonDict]:
 # The library role whose steps count as reviews (matched by its id, so its
 # aliases count too). A check with any other role, such as test, is a test.
 # When the user removes this role, renames it or takes its [checks] mark
-# away, the keyword rule below never fires.
+# away, a run cannot require a review.
 REVIEW_ROLE = "review"
 
-# The words that show the user asked for a review, in the request or a
-# later message for the dispatcher. Kept small on purpose: each one makes a
-# finish without a review go back to the dispatcher once and then wait for
-# the user.
-REVIEW_WORDS = ("审查", "审阅", "评审", "复审")
-# "review", "reviewer", "reviewed", ... but not "preview"; Chinese text
-# may run straight into it ("请review一下").
-_REVIEW_WORD = re.compile(r"(?<![A-Za-z])review", re.IGNORECASE)
-# How the rejection the keyword rule makes starts; a second finish without
-# a review in the same run then waits for the user (or warns).
-_NO_REVIEW = "the user asked for a review"
+# How the rejection for a missing required review starts; a second finish
+# without one in the same run then waits for the user (or warns).
+_NO_REVIEW = "the user required a review"
 # The most characters of a failed step's error kept in the facts.
 _FACT_ERROR_CHARS = 300
 
+# Startup, status and cleanup StepEvent prefixes emitted by adapters that are
+# not file-read or tool calls.
+_META_STEP_PREFIXES = (
+    "permission mode ",
+    "sandbox ",
+    "effort ",
+    "asked for model ",
+    "rate limit:",
+    "retrying after ",
+    "codex error:",
+    "codex:",
+    "agy auto-denied ",
+    "removed an empty ",
+    "removed the empty ",
+    "left .codex",
+    "left .agents",
+    "left .aws",
+    "crewdesk will not remove ",
+    "file change failed:",
+)
 
-def mentions_review(text: str) -> bool:
-    """Whether ``text`` asks for a review, by the words above."""
-    return bool(_REVIEW_WORD.search(text or "")) or any(w in (text or "") for w in REVIEW_WORDS)
+
+def validate_review_request(config: RunConfig,
+                            review: Union[bool, str, None]) -> Union[bool, str, None]:
+    """Validate and normalise the structured ``review`` setting of a run.
+    Returns None (not required), True (any independent member), or a member
+    id string (that member must finish a review step after the last change).
+    Raises ``ProtocolError`` when invalid."""
+    if review is None or review is False or review == "":
+        return None
+    if review is True:
+        if review_role(config) is None:
+            raise ProtocolError(
+                f"review requires a role with id {REVIEW_ROLE!r} marked checks=true in the "
+                "settings")
+        return True
+    if isinstance(review, str):
+        rev = check_id(review.strip(), "review")
+        if config.member(rev) is None:
+            raise ProtocolError(f"review: unknown member {rev!r}")
+        if review_role(config) is None:
+            raise ProtocolError(
+                f"review requires a role with id {REVIEW_ROLE!r} marked checks=true in the "
+                "settings")
+        return rev
+    raise ProtocolError(f"review: expected true, false or a member id, got {type(review).__name__}")
 
 
-def _request_is_a_message(state: RunState) -> bool:
-    """Whether the run started with "@name" or a debate, race or split: its
-    request is then message m1, made by run_started (always record 1)."""
-    return any(m.seq == 1 and not m.plain for m in state.messages)
-
-
-def asks_for_review(state: RunState) -> bool:
-    """Whether the user's request or one of their messages for the
-    dispatcher mentions a review. A direct assignment ("@name ...") and the
-    message of a debate, race or split are not read: their steps are not
-    review steps, so the words there would only send the run back."""
-    texts = [m.text for m in state.messages if m.plain]
-    if not _request_is_a_message(state):
-        texts.insert(0, state.request or "")
-    return any(mentions_review(t) for t in texts)
+def has_tool_activity(a: AssignmentState) -> bool:
+    """True when a step recorded file changes or any non-metadata StepEvent."""
+    if a.files:
+        return True
+    for s in a.steps:
+        text = (s or "").strip().lower()
+        if text and not text.startswith(_META_STEP_PREFIXES):
+            return True
+    return False
 
 
 def review_role(config: RunConfig):
@@ -783,9 +813,9 @@ def is_review(config: RunConfig, a: AssignmentState) -> bool:
 
 
 def reviews_done(state: RunState, config: RunConfig) -> List[AssignmentState]:
-    """Review steps the dispatcher assigned that finished well."""
-    return [a for a in state.work() if a.ok and a.step is None and a.message is None
-            and is_review(config, a)]
+    """Review steps (dispatcher-assigned or direct @name with [checks] role)
+    that finished well; mode steps never count."""
+    return [a for a in state.work() if a.ok and a.step is None and is_review(config, a)]
 
 
 def last_change(state: RunState) -> Optional[AssignmentState]:
@@ -806,7 +836,8 @@ def reviews_after_changes(state: RunState, config: RunConfig) -> List[Assignment
 
 def _not_a_check(state: RunState, config: RunConfig, aid: str) -> Optional[str]:
     """Why ``aid`` cannot be named in a finish's "checks", or None when it
-    is a review or test step the dispatcher assigned that finished well."""
+    is a review or test step (dispatcher-assigned or direct @name with a
+    [checks] role) that finished well."""
     a = state.assignments.get(aid)
     if a is None:
         return f"there is no step {aid!r} in this run"
@@ -819,9 +850,9 @@ def _not_a_check(state: RunState, config: RunConfig, aid: str) -> Optional[str]:
         what = f"the user's {mode.mode} {mode.message}" if mode is not None else "a mode"
         return (f"{aid} was a step of {what}; steps of a debate, race or split do not count as a "
                 "review or test")
-    if a.message is not None:
+    if a.message is not None and not a.checks:
         return (f"{aid} was the user's direct assignment of {a.member!r} (message {a.message}); "
-                "it has no role, so it does not count as a review or test")
+                "it has no [checks] role, so it does not count as a review or test")
     if not a.checks:
         role = role_of(a)
         what = f"its role {role!r} is not marked [checks]" if role else "it has no role"
@@ -838,8 +869,8 @@ def _not_a_check(state: RunState, config: RunConfig, aid: str) -> Optional[str]:
 def check_report(state: RunState, ctx: GuardContext, checks: Sequence[str] = (),
                  approved: Sequence[str] = ()) -> Optional[Trigger]:
     """The reviews and tests a finish says its report relies on, then a
-    review the user asked for that no member did after the last change
-    (rule ``report_check``).
+    structured review requirement that no matching member met after the last
+    change (rule ``report_check``).
     The first is always the dispatcher's to fix. The second goes back to
     the dispatcher once; after that it waits for the user like
     ``finish_check`` (or warns, by the same setting), until the user lets
@@ -847,7 +878,7 @@ def check_report(state: RunState, ctx: GuardContext, checks: Sequence[str] = (),
     config = ctx.config
     ids = list(checks)
     usable = ", ".join(a.id for a in state.work() if a.checks and a.ok
-                       and a.step is None and a.message is None) or "none"
+                       and a.step is None) or "none"
     for i, aid in enumerate(ids):
         if aid in ids[:i]:
             return _reject(Rule.REPORT_CHECK, f"{aid!r} is listed more than once in \"checks\"")
@@ -859,11 +890,29 @@ def check_report(state: RunState, ctx: GuardContext, checks: Sequence[str] = (),
     if Rule.REPORT_CHECK in approved or state.report_check_approved:
         return None
     role = review_role(config)
-    if role is None or not asks_for_review(state) or reviews_after_changes(state, config):
+    if role is None or not state.review_required:
+        return None
+    after = reviews_after_changes(state, config)
+    required_by = state.review_by
+    matching = [a for a in after if a.member == required_by] if required_by is not None else after
+    if matching:
         return None
     done = reviews_done(state, config)
     last = last_change(state)
-    if done and last is not None:
+    if required_by is not None:
+        by_done = [a for a in done if a.member == required_by]
+        if by_done and last is not None:
+            latest = max(by_done, key=lambda a: a.started_seq)
+            missing = (f"the review by {required_by!r} was done before the change {last.id}: "
+                       f"the last review step (role {role.id!r}) by {required_by!r}, {latest.id}, "
+                       f"started before {last.id} by {last.member!r} and did not see it")
+        elif after:
+            others = ", ".join(f"{a.id} by {a.member!r}" for a in after)
+            missing = (f"{required_by!r} has not finished a review step (role {role.id!r}) after "
+                       f"the last change (other review steps: {others})")
+        else:
+            missing = f"{required_by!r} has not finished a review step (role {role.id!r}) in this run"
+    elif done and last is not None:
         latest = max(done, key=lambda a: a.started_seq)
         missing = (f"the review was done before the change {last.id}: the last review step "
                    f"(role {role.id!r}), {latest.id} by {latest.member!r}, started before "
@@ -878,15 +927,19 @@ def check_report(state: RunState, ctx: GuardContext, checks: Sequence[str] = (),
     if not earlier:
         then = ("the run then finishes with a warning" if config.guards.finish_check == "warn"
                 else "the user is then asked whether to finish anyway")
+        if required_by is not None:
+            who_msg = (f"Assign the review, after the changes it reviews are done, to "
+                       f"{required_by!r} (your own member {config.dispatcher!r} at level read, "
+                       f"if that is you); if {required_by!r} cannot do it, ask the user with "
+                       "ask_user instead of choosing someone else.")
+        else:
+            who_msg = ("Assign the review, after the changes it reviews are done, to a member "
+                       "who can review and did not make the changes (your own member "
+                       f"{config.dispatcher!r} at level read, if independent).")
         return _reject(Rule.REPORT_CHECK, f"{_NO_REVIEW}, but {missing}; what you read in your "
-                       "own turns is not a review. Assign the review, after the changes it "
-                       "reviews are done, to the member the user named (your own member "
-                       f"{config.dispatcher!r} at level read, if that is you); if that member "
-                       "cannot do it, ask the user with ask_user instead of choosing someone "
-                       "else. If the user named nobody, choose a member who can review and did "
-                       "not make the changes. If the review cannot be done, finish again and say "
-                       f"so in the report: {then}")
-    reason = f"the dispatcher wants to finish, but the user asked for a review and {missing}"
+                       f"own turns is not a review. {who_msg} If the review cannot be done, "
+                       f"finish again and say so in the report: {then}")
+    reason = f"the dispatcher wants to finish, but the user required a review and {missing}"
     if config.guards.finish_check == "warn":
         return Trigger(rule=Rule.REPORT_CHECK, outcome="warn", reason=reason)
     return _pause(Rule.REPORT_CHECK, reason, (Choice.APPROVE, Choice.BACK, Choice.STOP))
@@ -908,7 +961,9 @@ def check_facts(state: RunState, config: RunConfig) -> List[JsonDict]:
     (the library id), whether it finished well (a step cut short counts as
     failed, with why) and which changes it checked. When the run has
     changes that count and a step checked none of them, it says so
-    (``checked_nothing``). Empty when there were none."""
+    (``checked_nothing``). When a successful step had no attached reply and
+    no observed file-read/tool activity, it sets ``no_tool_activity``.
+    Empty when there were none."""
     work = state.work()
     changed = any(counts_as_change(w) for w in work)
     out: List[JsonDict] = []
@@ -924,6 +979,8 @@ def check_facts(state: RunState, config: RunConfig) -> List[JsonDict]:
                           "covers": _checked_steps(config, work, c)}
         if changed and not fact["covers"]:
             fact["checked_nothing"] = True
+        if c.ok and not (c.decision or {}).get("attach") and not has_tool_activity(c):
+            fact["no_tool_activity"] = True
         if not c.ok:
             why = ("it had not finished when the run ended" if c.status == "running"
                    else (c.error or {}).get("message") or "no reason given")
@@ -937,6 +994,26 @@ def check_facts(state: RunState, config: RunConfig) -> List[JsonDict]:
     return out
 
 
+def end_checks(state: RunState, config: Optional[RunConfig] = None) -> List[JsonDict]:
+    """The review/test facts of an ended run: what ``run_finished`` recorded
+    when present, or computed from the log for a stopped run that lacks
+    ``checks`` (such as replying ``stop`` at a pause or an older stopped log)."""
+    if state.end is None:
+        return []
+    if "checks" in state.end:
+        return list(state.end["checks"])
+    if state.end.get("status") == "stopped":
+        cfg = config
+        if cfg is None and state.config is not None:
+            try:
+                cfg = RunConfig.from_json(state.config)
+            except ProtocolError:
+                cfg = None
+        if cfg is not None:
+            return check_facts(state, cfg)
+    return []
+
+
 def fact_text(fact: JsonDict) -> str:
     """One review or test of ``check_facts`` in one line:
     "a9 review · Codex (codex) · checks a5 · finished"."""
@@ -946,29 +1023,16 @@ def fact_text(fact: JsonDict) -> str:
     elif fact.get("checked_nothing"):
         text += " · checked none of the changes"
     if fact.get("status") == "ok":
-        return text + " · finished"
+        text += " · finished"
+        if fact.get("no_tool_activity"):
+            text += " · no file-read or tool activity observed"
+        return text
     return text + f" · failed ({fact.get('error') or 'no reason given'})"
 
 
-def check_finish(state: RunState, ctx: GuardContext,
-                 approved: Sequence[str] = (), checks: Sequence[str] = ()) -> Optional[Trigger]:
-    """Before ending the run: a message of the user the dispatcher has not
-    seen yet (it decides again), then the reviews and tests the report
-    relies on (``checks``) and a review the user asked for
-    (``report_check``), then changes nobody else reviewed or tested and
-    questions the user never answered (the user can finish anyway)."""
-    unseen = unseen_messages(state)
-    if unseen:
-        ids = ", ".join(m.id for m in unseen)
-        return _reject(Rule.FINISH_CHECK, f"the user sent a message ({ids}) after your turn "
-                       "started; read it in the run so far and decide again")
-    trigger = check_report(state, ctx, checks, approved)
-    if trigger is not None:
-        return trigger
-    if Rule.FINISH_CHECK in approved:
-        return None
+def _finish_problems(state: RunState, config: RunConfig) -> List[str]:
     problems = []
-    unchecked = uncovered_writes(state, ctx.config)
+    unchecked = uncovered_writes(state, config)
     if unchecked:
         who = ", ".join(f"{w.id} by {w.member}" for w in unchecked)
         problems.append(f"changes without a review or test by another member ({who})")
@@ -979,6 +1043,34 @@ def check_finish(state: RunState, ctx: GuardContext,
     if parts:
         problems.append("parts of the split the user approved that are not done (" + "; ".join(
             f"part {p['number']}: {p['member']}" for p in parts) + ")")
+    return problems
+
+
+def check_finish(state: RunState, ctx: GuardContext,
+                 approved: Sequence[str] = (), checks: Sequence[str] = ()) -> Optional[Trigger]:
+    """Before ending the run: a message of the user the dispatcher has not
+    seen yet (it decides again), then the reviews and tests the report
+    relies on (``checks``) and a required review (``report_check``), then
+    changes nobody else reviewed or tested, unanswered questions and open
+    split parts. When a ``report_check`` pause or warning fires alongside
+    ``finish_check`` problems, both are merged into a single pause/warning."""
+    unseen = unseen_messages(state)
+    if unseen:
+        ids = ", ".join(m.id for m in unseen)
+        return _reject(Rule.FINISH_CHECK, f"the user sent a message ({ids}) after your turn "
+                       "started; read it in the run so far and decide again")
+    trigger = check_report(state, ctx, checks, approved)
+    if trigger is not None:
+        if trigger.outcome in ("pause", "warn") and Rule.FINISH_CHECK not in approved:
+            problems = _finish_problems(state, ctx.config)
+            if problems:
+                reason = trigger.reason + "; also there are " + " and ".join(problems)
+                return Trigger(rule=Rule.REPORT_CHECK, outcome=trigger.outcome,
+                               reason=reason, options=trigger.options, limit=trigger.limit)
+        return trigger
+    if Rule.FINISH_CHECK in approved:
+        return None
+    problems = _finish_problems(state, ctx.config)
     if not problems:
         return None
     reason = "the dispatcher wants to finish, but there are " + " and ".join(problems)

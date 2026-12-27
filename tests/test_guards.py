@@ -850,6 +850,41 @@ class AntiLoopTests(LoopTestCase):
         self.assertEqual(engine.advance(), "waiting")
         self.assertEqual(len(self.members["cat"].turns), 2)
 
+    def test_interrupted_assignment_does_not_trigger_anti_loop(self):
+        from crewdesk.engine.log import EventLog
+        from crewdesk.engine.loop import Engine
+        from crewdesk.protocol import RecordType, Source
+
+        same = assign("cat", "read", "review", "check app.py")
+        engine = self.start(same, finish())
+        # Simulate an interrupted assignment left running before crash/stop.
+        log = EventLog.open(engine.log.path, fsync=False)
+        log.append(RecordType.ASSIGNMENT_STARTED, Source.DISPATCHER, {
+            "assignment_id": "a1",
+            "member": "cat",
+            "adapter": self.members["cat"].adapter if hasattr(self.members["cat"], "adapter") else "cat-tool",
+            "turn": {"member": "cat", "brief": "check app.py", "level": "read",
+                     "workdir": self.workdir},
+            "decision": same,
+        })
+        resumed = Engine.resume(engine.log.path, self.adapters(), fsync=False)
+        self.assertTrue(resumed.state.assignments["a1"].interrupted)
+        # Re-issuing the exact same assignment after interruption runs without pausing.
+        self.dispatcher.prompts.clear()
+        self.dispatcher.replies.clear()
+        self.dispatcher.add(same, finish())
+        self.assertEqual(resumed.advance(), "finished")
+        self.assertEqual([g["rule"] for g in resumed.state.guard_events], [])
+        self.assertEqual(len(self.members["cat"].turns), 1)
+        # Repeating it again after a normal completion still triggers anti_loop.
+        from loop_support import NoSnapshots, team
+        self.dispatcher.replies.clear()
+        self.dispatcher.add(same, same, finish())
+        engine2 = Engine.start(self.runs_dir, "repeat check", team(), self.adapters(),
+                               self.workdir, run_id="run-2", fsync=False, workspace=NoSnapshots())
+        self.assertEqual(engine2.advance(), "waiting")
+        self.assertEqual(engine2.state.pending.rule, "anti_loop")
+
     def test_rejections_in_a_row_pause(self):
         bad = assign("bob", "run", "write")
         engine = self.start(bad, bad, bad, finish())

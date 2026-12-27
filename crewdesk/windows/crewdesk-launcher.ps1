@@ -87,12 +87,14 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy
 
+$LauncherVersion = "0.1.2"
 $Here = $PSScriptRoot
 $AppDir = Join-Path $env:LOCALAPPDATA "crewdesk"
 $TokenFile = Join-Path $AppDir ("serve-" + $Port + ".token")
 $ProbeHosts = @("localhost", "127.0.0.1")
 $script:Base = "http://localhost:$Port"
 $script:LastProbeError = ""
+$script:SessionInfo = $null
 $Marker = "crewdesk-launcher: "
 $script:DistroName = $Distro
 $script:LogPath = ""
@@ -257,6 +259,7 @@ function Get-TokenState([string]$Key) {
     # "valid": the server answers 200 with this key. "stale": it answers with
     # another status (a server with another key), or nothing listens on the
     # port. "unknown": no answer in time (a busy server keeps its key file).
+    $script:SessionInfo = $null
     $sawResponse = $false
     $sawConnectFailure = $false
     $sawUnknown = $false
@@ -268,6 +271,11 @@ function Get-TokenState([string]$Key) {
                 -Headers @{ "X-Crewdesk-Token" = $Key }
             if ($answer.StatusCode -eq 200) {
                 $script:Base = $url
+                try {
+                    $script:SessionInfo = ($answer.Content | ConvertFrom-Json)
+                } catch {
+                    $script:SessionInfo = $null
+                }
                 return "valid"
             }
             $sawResponse = $true
@@ -410,6 +418,133 @@ function Find-Browser {
     return $null
 }
 
+function Get-StaleServerMessage($Session) {
+    if ($null -eq $Session) { return "" }
+    $assetsMissing = ($null -ne $Session.assets_ok -and $Session.assets_ok -eq $false)
+    $isStale = ($null -ne $Session.stale -and $Session.stale -eq $true)
+    if ($assetsMissing -or $isStale) {
+        return ("端口 $Port 上仍在运行的 CrewDesk 服务是升级或重装前启动的，它的网页文件已经变更或不存在。" +
+            "请先运行 Stop CrewDesk（或用 -Stop）停掉旧服务，再重新双击打开。`n`n" +
+            "The CrewDesk server running on port $Port was started before an upgrade or reinstall, " +
+            "and its installed web files have changed or are missing. Stop it first with Stop CrewDesk " +
+            "(or -Stop), then open CrewDesk again.")
+    }
+    $runningVersion = ""
+    if ($null -ne $Session.version) { $runningVersion = [string]$Session.version }
+    if ($runningVersion -and $runningVersion -ne $LauncherVersion) {
+        return ("端口 $Port 上仍在运行的 CrewDesk 服务版本是 $runningVersion，与当前启动器版本（$LauncherVersion）不一致。" +
+            "请先运行 Stop CrewDesk（或用 -Stop）停掉旧服务，再重新双击打开。`n`n" +
+            "The CrewDesk server running on port $Port is version $runningVersion, which differs from " +
+            "this launcher ($LauncherVersion). Stop the old server first with Stop CrewDesk (or -Stop), " +
+            "then open CrewDesk again.")
+    }
+    return ""
+}
+
+function Get-BrowserProfileDir([string]$BrowserName) {
+    if ($Port -eq 8787) {
+        return (Join-Path $AppDir ("browser-profile\" + $BrowserName))
+    }
+    return (Join-Path $AppDir ("browser-profile\" + $BrowserName + "-" + $Port))
+}
+
+function Focus-ExistingWindow([string]$BrowserName, [string]$ProfileDir) {
+    $exe = ""
+    if ($BrowserName -eq "chrome") { $exe = "chrome.exe" }
+    elseif ($BrowserName -eq "edge") { $exe = "msedge.exe" }
+    else { return $false }
+    try {
+        $procs = $null
+        if (Get-Command Get-CimInstance -ErrorAction SilentlyContinue) {
+            $procs = Get-CimInstance -ClassName Win32_Process -Filter ("Name='" + $exe + "'") -ErrorAction Stop
+        } else {
+            $procs = Get-WmiObject -Class Win32_Process -Filter ("Name='" + $exe + "'") -ErrorAction Stop
+        }
+        $needle = $ProfileDir.ToLowerInvariant()
+        $pids = @()
+        foreach ($p in $procs) {
+            $cmd = ""
+            if ($null -ne $p.CommandLine) { $cmd = ([string]$p.CommandLine).ToLowerInvariant() }
+            if ($cmd -and $cmd.Contains($needle)) {
+                $pids += [int]$p.ProcessId
+            }
+        }
+        if ($pids.Count -eq 0) { return $false }
+        if (-not ("CrewDeskWin32" -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+public static class CrewDeskWin32 {
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsProc enumProc, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto)]
+    private static extern int GetWindowTextLength(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern bool BringWindowToTop(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    private const uint GW_OWNER = 4;
+    private const int SW_RESTORE = 9;
+
+    public static bool FocusProcessWindow(int[] targetPids) {
+        if (targetPids == null || targetPids.Length == 0) return false;
+        HashSet<uint> wanted = new HashSet<uint>();
+        foreach (int pid in targetPids) {
+            if (pid > 0) wanted.Add((uint)pid);
+        }
+        IntPtr found = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
+            if (!IsWindowVisible(hWnd)) return true;
+            if (GetWindow(hWnd, GW_OWNER) != IntPtr.Zero) return true;
+            if (GetWindowTextLength(hWnd) <= 0) return true;
+            uint pid;
+            GetWindowThreadProcessId(hWnd, out pid);
+            if (wanted.Contains(pid)) {
+                found = hWnd;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        if (found == IntPtr.Zero) return false;
+        if (IsIconic(found)) {
+            ShowWindow(found, SW_RESTORE);
+        }
+        BringWindowToTop(found);
+        SetForegroundWindow(found);
+        return true;
+    }
+}
+'@ -ErrorAction Stop
+        }
+        return [bool][CrewDeskWin32]::FocusProcessWindow([int[]]$pids)
+    } catch {
+        return $false
+    }
+}
+
 function Open-Page([string]$Key) {
     $page = "$script:Base/#token=$Key"
     if ($NoBrowser) {
@@ -421,7 +556,7 @@ function Open-Page([string]$Key) {
     if ($found) {
         # A profile of its own: the window is not mixed with the user's
         # browser windows, and gets a taskbar button of its own.
-        $profileDir = Join-Path $AppDir ("browser-profile\" + $found.Name)
+        $profileDir = Get-BrowserProfileDir $found.Name
         New-Item -ItemType Directory -Force -Path $profileDir | Out-Null
         $browserArgs = @(
             ("--app=" + $page),
@@ -482,12 +617,21 @@ try {
 
     if ($Stop) { Stop-Server }
 
-    # 1. A server this launcher started, still running: only open the window.
+    # 1. A server this launcher started, still running: check it is not stale
+    # or from another version, then focus its window (or open a new one).
     # A key that no longer works is removed.
     $saved = Read-SavedToken
     if ($saved) {
         $state = Get-TokenState $saved
         if ($state -eq "valid") {
+            $staleMsg = Get-StaleServerMessage $script:SessionInfo
+            if ($staleMsg) { Stop-WithMessage $staleMsg }
+            if (-not $NoBrowser -and $Browser -ne "default") {
+                $found = Find-Browser
+                if ($found -and (Focus-ExistingWindow $found.Name (Get-BrowserProfileDir $found.Name))) {
+                    exit 0
+                }
+            }
             Open-Page $saved
             exit 0
         }

@@ -19,10 +19,16 @@ import subprocess
 import unittest
 
 from crewdesk.engine.decision import DecisionError, extract_decision
-from crewdesk.engine.guards import check_facts, fact_text, mentions_review, review_role
+from crewdesk.engine.guards import (
+    check_facts,
+    end_checks,
+    fact_text,
+    review_role,
+    validate_review_request,
+)
 from crewdesk.engine.log import read_log, replay
-from crewdesk.engine.loop import Engine
-from crewdesk.engine.messages import ModeRequest, Target
+from crewdesk.engine.loop import Engine, EngineError
+from crewdesk.engine.messages import MessageError, ModeRequest, Target, direct_target
 from crewdesk.engine.project import markdown, prompt_section, run_entry
 from crewdesk.engine.prompts import describe_record
 from crewdesk.engine.workspace import NoSnapshots
@@ -196,8 +202,11 @@ class FormatTest(unittest.TestCase):
                          "a4 review · Cat (cat) · failed (boom)")
         self.assertEqual(fact_text(dict(FACT, covers=[], checked_nothing=True)),
                          "a4 review · Cat (cat) · checked none of the changes · finished")
+        self.assertEqual(fact_text(dict(FACT, no_tool_activity=True)),
+                         "a4 review · Cat (cat) · checks a2 · finished · no file-read or tool "
+                         "activity observed")
 
-    def test_checked_nothing_is_a_boolean(self):
+    def test_checked_nothing_and_no_tool_activity_are_booleans(self):
         nothing = dict(FACT, covers=[], checked_nothing=True)
         validate_record_data(RecordType.RUN_FINISHED, {"status": "finished", "checks": [nothing]})
         with self.assertRaises(ProtocolError) as ctx:
@@ -205,15 +214,43 @@ class FormatTest(unittest.TestCase):
                                  {"status": "finished", "checks": [dict(nothing,
                                                                         checked_nothing="yes")]})
         self.assertIn("checked_nothing: expected a boolean", str(ctx.exception))
+        no_tool = dict(FACT, no_tool_activity=True)
+        validate_record_data(RecordType.RUN_FINISHED, {"status": "finished", "checks": [no_tool]})
+        with self.assertRaises(ProtocolError) as ctx:
+            validate_record_data(RecordType.RUN_FINISHED,
+                                 {"status": "finished", "checks": [dict(no_tool,
+                                                                        no_tool_activity="yes")]})
+        self.assertIn("no_tool_activity: expected a boolean", str(ctx.exception))
 
-    def test_the_review_words(self):
-        for text in ("最后由 claude 审查", "请审阅一下", "做一次评审", "再复审", "please review it",
-                     "Code Review at the end", "请review一下", "reviewer: codex"):
-            with self.subTest(text=text):
-                self.assertTrue(mentions_review(text))
-        for text in ("写一个统计字数的小工具", "add a preview page", "审核", "test it", ""):
-            with self.subTest(text=text):
-                self.assertFalse(mentions_review(text))
+    def test_run_started_review_validation(self):
+        validate_record_data(RecordType.RUN_STARTED,
+                             {"run_id": "r1", "request": "x", "review": True})
+        validate_record_data(RecordType.RUN_STARTED,
+                             {"run_id": "r1", "request": "x", "review": False})
+        validate_record_data(RecordType.RUN_STARTED,
+                             {"run_id": "r1", "request": "x", "review": "cat"})
+        with self.assertRaises(ProtocolError):
+            validate_record_data(RecordType.RUN_STARTED,
+                                 {"run_id": "r1", "request": "x", "review": 123})
+        with self.assertRaises(ProtocolError):
+            validate_record_data(RecordType.RUN_STARTED,
+                                 {"run_id": "r1", "request": "x", "review": "bad id"})
+
+    def test_direct_role_validation(self):
+        validate_record_data(RecordType.USER_MESSAGE,
+                             {"message_id": "m1", "text": "@cat check", "mode": "normal",
+                              "to": "cat", "level": "read", "role": "review"})
+        validate_record_data(RecordType.RUN_STARTED,
+                             {"run_id": "r1", "request": "@cat check",
+                              "to": "cat", "level": "read", "role": "review"})
+        with self.assertRaises(ProtocolError):
+            validate_record_data(RecordType.USER_MESSAGE,
+                                 {"message_id": "m1", "text": "hi", "mode": "normal",
+                                  "role": "review"})
+        with self.assertRaises(ProtocolError):
+            validate_record_data(RecordType.USER_MESSAGE,
+                                 {"message_id": "m1", "text": "hi", "mode": "debate",
+                                  "members": ["ann", "bob"], "role": "review"})
 
 
 # ---------------------------------------------------------------------------
@@ -263,7 +300,7 @@ class ChecksGuardTest(LoopTestCase):
         self.assertIn("\"checks\" cannot name a2: a2 by 'ann' is not a review or test: its role "
                       "'write' is not marked [checks]", reasons(engine)[0])
 
-    def test_a_step_the_user_assigned_with_a_name_is_refused(self):
+    def test_a_step_the_user_assigned_with_a_name_without_role_is_refused(self):
         engine = self.start(done("cat 看过了", ["a1"]), done())
         engine.send_message("@cat 看看 app.py 有没有问题")
         # The direct assignment comes first (a1), before the dispatcher's turn.
@@ -271,9 +308,45 @@ class ChecksGuardTest(LoopTestCase):
         self.assertEqual(engine.state.assignments["a1"].message, "m1")
         self.assertEqual(self.guards(), [("report_check", "reject")])
         self.assertIn("\"checks\" cannot name a1: a1 was the user's direct assignment of 'cat' "
-                      "(message m1); it has no role, so it does not count as a review or test",
-                      reasons(engine)[0])
+                      "(message m1); it has no [checks] role, so it does not count as a review or "
+                      "test", reasons(engine)[0])
         self.assertNotIn("checks", end_data(engine))
+
+    def test_a_direct_assignment_with_a_check_role_counts(self):
+        engine = self.start(assign("ann", "edit", "write"),
+                            done("cat 审查通过", ["a3"]),
+                            write_approval="off", review="cat")
+        self.members["ann"].actions.append(
+            lambda turn: engine.send_message("@cat 审查 app.py", role="review"))
+        self.assertEqual(engine.advance(), "finished")
+        self.assertEqual(self.guards(), [])
+        a3 = engine.state.assignments["a3"]
+        self.assertEqual((a3.message, a3.checks, a3.turn["role"]), ("m1", True, "review"))
+        self.assertEqual(end_data(engine)["checks"], [
+            {"step": "a3", "member": "cat", "name": "Cat", "role": "review", "status": "ok",
+             "covers": ["a2"]}])
+        self.assert_replays()
+
+    def test_a_direct_assignment_with_a_check_role_enforces_writer_reviewer(self):
+        engine = self.start(assign("ann", "edit", "write"), done("ok"),
+                            write_approval="off", finish_check="warn")
+        self.members["ann"].actions.append(
+            lambda turn: engine.send_message("@ann 审查自己写的", role="review"))
+        self.assertEqual(engine.advance(), "finished")
+        self.assertIn(("writer_reviewer", "reject"), self.guards())
+        self.assertEqual(engine.state.message("m1").status, "refused")
+
+    def test_a_direct_assignment_rejects_non_check_or_unknown_role(self):
+        engine = self.start(done())
+        with self.assertRaises(MessageError) as ctx:
+            engine.send_message("@cat 干活", role="write")
+        self.assertEqual(ctx.exception.code, "bad_role")
+        with self.assertRaises(MessageError) as ctx:
+            engine.send_message("@cat 干活", role="nope")
+        self.assertEqual(ctx.exception.code, "bad_role")
+        with self.assertRaises(MessageError) as ctx:
+            engine.send_message("给调度者", role="review")
+        self.assertEqual(ctx.exception.code, "role_without_member")
 
     def test_a_successful_review_or_test_lets_the_run_finish(self):
         engine = self.write_and_test(review("cat"), done("bob 测试、cat 审查都通过", ["a4", "a6"]))
@@ -338,7 +411,7 @@ class IncidentTest(LoopTestCase):
             review("lead", brief="review app.py"),                      # a6 -> a7
             "审查结果：app.py 可以接受。",                              # lead's own member, a7
             done("Lead 审查了改动（a7），bob 测试通过（a4）", ["a7", "a4"]),  # a8
-            request=REVIEW_REQUEST, write_approval="off")
+            request=REVIEW_REQUEST, write_approval="off", review="lead")
         self.assertEqual(engine.advance(), "finished")
         self.assertEqual(self.guards(), [("report_check", "reject")])
         a7 = engine.state.assignments["a7"]
@@ -350,7 +423,7 @@ class IncidentTest(LoopTestCase):
             {"step": "a4", "member": "bob", "name": "Bob", "role": "test", "status": "ok",
              "covers": ["a2"]},
             {"step": "a7", "member": "lead", "name": "Lead", "role": "review", "status": "ok",
-             "covers": ["a2"]}])
+             "covers": ["a2"], "no_tool_activity": True}])
         self.assertEqual(engine.state.end["checks"], end_data(engine)["checks"])
         # The rules the dispatcher was given from its first turn on.
         first = self.dispatcher.prompts[0]
@@ -360,8 +433,9 @@ class IncidentTest(LoopTestCase):
         self.assertIn("ask the user with ask_user; do not choose someone else", first)
         self.assertIn('"checks": ["<optional: ids of the review and test steps your report '
                       'relies on, e.g. a9>"]', first)
-        self.assertIn("finishing is rejected once; if you finish again without one, the user "
-                      "is then asked", first)
+        self.assertIn("REQUIRED REVIEW: the user required a review by 'lead'", first)
+        self.assertIn("Finishing without one is rejected once; if you finish again without it, "
+                      "the user is then asked", first)
         self.assert_replays()
 
     def test_another_member_reviews(self):
@@ -372,7 +446,7 @@ class IncidentTest(LoopTestCase):
         engine = self.start(assign("ann", "edit", "write"), review("codex"),
                             done("Codex 审查了改动", ["a4"]),
                             config=team(members=members, write_approval="off"),
-                            request="写一个小工具，最后由 codex 审查")
+                            request="写一个小工具，最后由 codex 审查", review="codex")
         self.assertEqual(engine.advance(), "finished")
         self.assertEqual(self.guards(), [])
         self.assertEqual(end_data(engine)["checks"], [
@@ -385,24 +459,22 @@ class IncidentTest(LoopTestCase):
         self.members["cat"].fail = ErrorEvent(ErrorCategory.OTHER, "the tool crashed")
         engine = self.start(assign("ann", "edit", "write"), review("cat"),
                             done("cat 的审查失败了"), done("cat 的审查失败了，没有审查"),
-                            request=REVIEW_REQUEST, write_approval="off")
+                            request=REVIEW_REQUEST, write_approval="off", review=True)
         self.assertEqual(engine.advance(), "waiting")
         self.assertEqual(self.guards(), [("report_check", "reject"), ("report_check", "pause")])
         first, second = reasons(engine)
-        self.assertTrue(first.startswith("the user asked for a review, but no member has "
+        self.assertTrue(first.startswith("the user required a review, but no member has "
                                          "finished a review step (role 'review') in this run"))
         self.assertIn("the user is then asked whether to finish anyway", first)
-        self.assertEqual(second, "the dispatcher wants to finish, but the user asked for a "
-                                 "review and no member has finished a review step (role "
-                                 "'review') in this run")
+        # B3: report_check and finish_check are merged into one pause.
+        self.assertIn("the dispatcher wants to finish, but the user required a review and no "
+                      "member has finished a review step (role 'review') in this run", second)
+        self.assertIn("changes without a review or test by another member (a2 by ann)", second)
         self.assertEqual(engine.state.pending.options, ["approve", "back", "stop"])
         engine.reply("approve")
-        # The change is still unchecked: the finish check asks next.
-        self.assertEqual(engine.advance(), "waiting")
-        self.assertEqual(engine.state.pending.rule, "finish_check")
-        self.assertTrue(engine.state.report_check_approved)
-        engine.reply("approve")
+        # Approving the merged pause lets the run finish immediately without a second pause.
         self.assertEqual(engine.advance(), "finished")
+        self.assertTrue(engine.state.report_check_approved)
         self.assertEqual(end_data(engine)["checks"], [
             {"step": "a4", "member": "cat", "name": "Cat", "role": "review", "status": "error",
              "covers": ["a2"], "error": "the tool crashed"}])
@@ -410,7 +482,7 @@ class IncidentTest(LoopTestCase):
 
     def test_a_review_done_before_an_interruption_still_counts(self):
         engine = self.start(assign("ann", "edit", "write"), review("cat"),
-                            request=REVIEW_REQUEST, write_approval="off")
+                            request=REVIEW_REQUEST, write_approval="off", review=True)
         engine.advance()  # the script runs out: the dispatcher's turn a5 fails
         self.assertEqual(engine.state.pending.kind, "dispatcher_error")
         engine.reply("retry")
@@ -448,14 +520,14 @@ class IncidentTest(LoopTestCase):
 
 
 # ---------------------------------------------------------------------------
-# A review the user asked for
+# A review the user required
 
 
 class AskedForReviewTest(LoopTestCase):
-    def with_a_test(self, *then, request="写个小工具，最后请审查一下", **guards):
+    def with_a_test(self, *then, request="写个小工具", review=True, **guards):
         guards.setdefault("write_approval", "off")
         return self.start(assign("ann", "edit", "write"), assign("bob", "read", "test"),
-                          *then, request=request, **guards)
+                          *then, request=request, review=review, **guards)
 
     def test_rejected_once_then_the_user_decides(self):
         engine = self.with_a_test(done("测过了"), done("测过了，没有审查"))
@@ -481,18 +553,32 @@ class AskedForReviewTest(LoopTestCase):
         self.assertEqual(self.guards(), [("report_check", "reject"), ("report_check", "warn")])
         self.assertIn("the run then finishes with a warning", reasons(engine)[0])
 
-    def test_warnings_of_both_rules_are_recorded(self):
+    def test_warnings_of_both_rules_are_merged(self):
         engine = self.start(assign("ann", "edit", "write"), done(), done(),
-                            request="最后审查", write_approval="off", finish_check="warn")
+                            request="写个小工具", review=True, write_approval="off",
+                            finish_check="warn")
         self.assertEqual(engine.advance(), "finished")
-        self.assertEqual(self.guards(), [("report_check", "reject"), ("report_check", "warn"),
-                                         ("finish_check", "warn")])
+        self.assertEqual(self.guards(), [("report_check", "reject"), ("report_check", "warn")])
+        self.assertIn("changes without a review or test by another member (a2 by ann)",
+                      reasons(engine)[1])
 
-    def test_a_message_that_asks_for_a_review(self):
-        engine = self.with_a_test(done(), done(), request="写个小工具")
-        engine.send_message("最后请 cat 审查一下")
+    def test_named_reviewer_rejects_other_members_review(self):
+        engine = self.with_a_test(review("bob"), done("bob 审查过了", ["a6"]),
+                                  done("只有 bob 审查过"), review="cat")
         self.assertEqual(engine.advance(), "waiting")
         self.assertEqual(self.guards(), [("report_check", "reject"), ("report_check", "pause")])
+        self.assertIn("'cat' has not finished a review step (role 'review') after the last change",
+                      reasons(engine)[0])
+        self.assertIn("other review steps: a6 by 'bob'", reasons(engine)[0])
+        engine.reply("back")
+        self.dispatcher.add(review("cat"), done("cat 审查通过", ["a10"]))
+        self.assertEqual(engine.advance(), "finished")
+
+    def test_review_words_without_structured_flag_do_not_trigger(self):
+        engine = self.with_a_test(done("测过了"), request="写个小工具，最后请审查一下", review=None)
+        engine.send_message("顺便 review 一下代码")
+        self.assertEqual(engine.advance(), "finished")
+        self.assertEqual(self.guards(), [])
 
     def test_a_test_is_not_a_review_but_an_alias_of_review_is(self):
         engine = self.with_a_test(review("cat", role="审查"), done("cat 审查通过"))
@@ -500,43 +586,30 @@ class AskedForReviewTest(LoopTestCase):
         self.assertEqual(self.guards(), [])
         self.assertEqual(end_data(engine)["checks"][1]["role"], "review")
 
-    def test_without_review_words_there_is_no_new_record(self):
-        engine = self.with_a_test(done(), request="写个小工具")
+    def test_without_review_flag_there_is_no_new_record(self):
+        engine = self.with_a_test(done(), request="写个小工具", review=None)
         self.assertEqual(engine.advance(), "finished")
         self.assertEqual(self.guards(), [])
         self.assertEqual(self.records(RecordType.PAUSED), [])
 
-    def test_without_the_review_role_the_words_do_nothing(self):
+    def test_validate_review_request_rejects_missing_role_or_member(self):
         config = team(write_approval="off")
-        config = dataclasses.replace(config, roles=tuple(r for r in config.roles
-                                                         if r.id != "review"))
-        self.assertIsNone(review_role(config))
-        engine = self.with_a_test(done(), config=config)
-        self.assertEqual(engine.advance(), "finished")
-        self.assertEqual(self.guards(), [])
-        self.assertNotIn("finishing is rejected once", self.dispatcher.prompts[0])
-        self.assertIn("with a role marked [checks], to the member the user named",
-                      self.dispatcher.prompts[0])
+        no_review = dataclasses.replace(config, roles=tuple(r for r in config.roles
+                                                            if r.id != "review"))
+        self.assertIsNone(review_role(no_review))
+        with self.assertRaises(ProtocolError):
+            validate_review_request(no_review, True)
+        with self.assertRaises(ProtocolError):
+            validate_review_request(config, "nobody")
+        with self.assertRaises(EngineError):
+            Engine.start(self.runs_dir, "x", no_review, self.adapters(), self.workdir,
+                         run_id="run-bad-rev", fsync=False, workspace=NoSnapshots(), review=True)
 
     def unmarked_review_config(self):
         config = team(write_approval="off")
         roles = tuple(dataclasses.replace(r, checks=False) if r.id == "review" else r
                       for r in config.roles)
         return dataclasses.replace(config, roles=roles)
-
-    def test_a_review_role_without_its_mark_does_nothing(self):
-        config = self.unmarked_review_config()
-        self.assertIsNone(review_role(config))
-        # The run: a step with the role review is no check now, bob's test
-        # covers the change, and the review words stop nothing.
-        engine = self.with_a_test(review("cat"), done("cat 看过了"), config=config)
-        self.assertEqual(engine.advance(), "finished")
-        self.assertEqual(self.guards(), [])
-        self.assertFalse(engine.state.assignments["a6"].checks)
-        self.assertEqual([f["step"] for f in end_data(engine)["checks"]], ["a4"])
-        self.assertNotIn("finishing is rejected once", self.dispatcher.prompts[0])
-        self.assertIn("with a role marked [checks], to the member the user named",
-                      self.dispatcher.prompts[0])
 
     def test_a_review_role_without_its_mark_cannot_be_named_in_checks(self):
         engine = self.start(assign("ann", "edit", "write"), review("cat"), done("ok", ["a4"]),
@@ -563,10 +636,6 @@ class AskedForReviewTest(LoopTestCase):
         self.assertEqual(self.guards(), [("finish_check", "pause")])
 
     def test_a_review_role_with_a_new_id_and_the_old_name_as_an_alias(self):
-        # The user renamed the role review to audit and kept "review" as an
-        # alias: assignments with the role review still resolve to it and
-        # count as checks, but the keyword rule looks for the id review
-        # only, so it never fires.
         config = self.renamed_review_config()
         engine = self.start(assign("ann", "edit", "write"), review("cat"),
                             done("cat 审查通过", ["a4"]), config=config,
@@ -577,7 +646,7 @@ class AskedForReviewTest(LoopTestCase):
         self.assertEqual(end_data(engine)["checks"], [
             {"step": "a4", "member": "cat", "name": "Cat", "role": "audit", "status": "ok",
              "covers": ["a2"]}])
-        self.assertNotIn("finishing is rejected once", self.dispatcher.prompts[0])
+        self.assertNotIn("REQUIRED REVIEW", self.dispatcher.prompts[0])
         self.assertIn("with a role marked [checks], to the member the user named",
                       self.dispatcher.prompts[0])
 
@@ -585,9 +654,10 @@ class AskedForReviewTest(LoopTestCase):
         engine = self.with_a_test(done(), done(), finish_check="warn")
         engine.advance()
         first = self.dispatcher.prompts[0]
-        self.assertIn("If the user asked for a review and no member has finished a step with the "
-                      "role review after the last change, finishing is rejected once; if you "
-                      "finish again without one, the run then finishes with a warning.", first)
+        self.assertIn("REQUIRED REVIEW: the user required an independent review with the role "
+                      "review after the last change. Finishing without one is rejected once; "
+                      "if you finish again without it, the run then finishes with a warning",
+                      first)
         self.assertNotIn("the user is then asked", first)
 
     def test_the_prompt_says_when_a_review_counts_and_who_does_it(self):
@@ -602,26 +672,19 @@ class AskedForReviewTest(LoopTestCase):
                       "finish.", first)
 
     def test_the_rejection_starts_with_fixed_words(self):
-        # A later finish knows the dispatcher was sent back once already by
-        # finding a report_check rejection that starts with these words in
-        # the log, also in a resumed run. Changing them breaks that for runs
-        # already in progress, so they are pinned here.
         from crewdesk.engine import guards
-        self.assertEqual(guards._NO_REVIEW, "the user asked for a review")
+        self.assertEqual(guards._NO_REVIEW, "the user required a review")
         engine = self.with_a_test(done(), done())
         engine.advance()
-        self.assertTrue(reasons(engine)[0].startswith("the user asked for a review, but "))
+        self.assertTrue(reasons(engine)[0].startswith("the user required a review, but "))
 
     def test_a_rejection_of_checks_is_not_the_one_time_rejection(self):
-        # Refusing a step in "checks" does not count as the keyword rule's
-        # one rejection: the next finish without a review is sent back, the
-        # one after that waits for the user.
         engine = self.with_a_test(done("ok", ["a3"]), done(), done())
         self.assertEqual(engine.advance(), "waiting")
         self.assertEqual(self.guards(), [("report_check", "reject")] * 2
                          + [("report_check", "pause")])
         self.assertTrue(reasons(engine)[0].startswith("\"checks\" cannot name a3"))
-        self.assertTrue(reasons(engine)[1].startswith("the user asked for a review, but "))
+        self.assertTrue(reasons(engine)[1].startswith("the user required a review, but "))
 
 
 # ---------------------------------------------------------------------------
@@ -632,21 +695,20 @@ class ReviewBeforeChangeTest(LoopTestCase):
     """Reviewed by cat (core); ann (acme) writes, bob (bolt) tests."""
 
     def test_a_review_before_the_change_does_not_count(self):
-        # The user asked for cat's review at the end; the dispatcher had cat
-        # review first, then ann change the code and bob test it.
         engine = self.start(review("cat"),                                   # a2
                             assign("ann", "edit", "write"),                  # a4
                             assign("bob", "read", "test"),                   # a6
                             done("Cat 审查了改动，bob 测试通过", ["a2", "a6"]),  # a7: refused
                             review("cat"),                                   # a8 -> a9
                             done("Cat 审查了改动（a9），bob 测试通过", ["a9", "a6"]),
-                            request="写个工具，最后由 cat 审查", write_approval="off")
+                            request="写个工具，最后由 cat 审查", write_approval="off",
+                            review="cat")
         self.assertEqual(engine.advance(), "finished")
         self.assertEqual(self.guards(), [("report_check", "reject")])
         first = reasons(engine)[0]
         self.assertTrue(first.startswith(
-            "the user asked for a review, but the review was done before the change a4: the "
-            "last review step (role 'review'), a2 by 'cat', started before a4 by 'ann' and did "
+            "the user required a review, but the review by 'cat' was done before the change a4: "
+            "the last review step (role 'review') by 'cat', a2, started before a4 by 'ann' and did "
             "not see it"), first)
         self.assertIn("Assign the review, after the changes it reviews are done", first)
         facts = end_data(engine)["checks"]
@@ -660,9 +722,6 @@ class ReviewBeforeChangeTest(LoopTestCase):
         self.assert_replays()
 
     def test_listing_an_early_review_in_checks_is_not_refused_by_itself(self):
-        # The user did not ask for a review: "checks" may name a review that
-        # came before the change (it is a review a member finished well);
-        # the facts say it checked none of the changes.
         engine = self.start(review("cat"), assign("ann", "edit", "write"),
                             assign("bob", "read", "test"),
                             done("cat 审查、bob 测试都通过", ["a2", "a6"]),
@@ -683,15 +742,16 @@ class ReviewBeforeChangeTest(LoopTestCase):
                             assign("bob", "read", "test"),                   # a8
                             done("cat 审查通过", ["a4", "a8"]),               # refused
                             done("cat 审查通过"),                            # waits
-                            request="写个工具，最后由 cat 审查", write_approval="off")
+                            request="写个工具，最后由 cat 审查", write_approval="off",
+                            review="cat")
         self.assertEqual(engine.advance(), "waiting")
         self.assertEqual(self.guards(), [("report_check", "reject"), ("report_check", "pause")])
         first, second = reasons(engine)
-        self.assertIn("the review was done before the change a6: the last review step (role "
-                      "'review'), a4 by 'cat', started before a6 by 'ann'", first)
-        self.assertEqual(second, "the dispatcher wants to finish, but the user asked for a "
-                                 "review and the review was done before the change a6: the "
-                                 "last review step (role 'review'), a4 by 'cat', started before "
+        self.assertIn("the review by 'cat' was done before the change a6: the last review step "
+                      "(role 'review') by 'cat', a4, started before a6 by 'ann'", first)
+        self.assertEqual(second, "the dispatcher wants to finish, but the user required a review "
+                                 "and the review by 'cat' was done before the change a6: the "
+                                 "last review step (role 'review') by 'cat', a4, started before "
                                  "a6 by 'ann' and did not see it")
         self.assertEqual(engine.state.pending.rule, "report_check")
         # Back, and a second review after the last change lets it finish.
@@ -704,7 +764,7 @@ class ReviewBeforeChangeTest(LoopTestCase):
     def test_without_changes_an_early_review_counts(self):
         engine = self.start(review("cat"), assign("ann", "read", "plan"),
                             done("cat 审查了方案", ["a2"]),
-                            request="出个方案，最后由 cat 审查")
+                            request="出个方案，最后由 cat 审查", review="cat")
         self.assertEqual(engine.advance(), "finished")
         self.assertEqual(self.guards(), [])
         # No change in the run: an empty "covers" is not called out.
@@ -713,12 +773,10 @@ class ReviewBeforeChangeTest(LoopTestCase):
              "covers": []}])
 
     def test_the_changes_that_count_are_those_of_the_other_rules(self):
-        # The same rule as uncovered_writes: an undone change, or one whose
-        # snapshots show it changed nothing, is not a change, so a review
-        # before it counts.
         from crewdesk.engine.guards import last_change, reviews_after_changes
         engine = self.start(review("cat"), assign("ann", "edit", "write"), done(), done(),
-                            request="写个工具，最后由 cat 审查", write_approval="off")
+                            request="写个工具，最后由 cat 审查", write_approval="off",
+                            review="cat")
         engine.advance()
         state = engine.state
         self.assertEqual(last_change(state).id, "a4")
@@ -780,14 +838,13 @@ class ReviewWordsWhereTest(LoopTestCase):
         self.assertEqual(engine.advance(), "finished")
         self.assertEqual(self.guards(), [])
 
-    def test_a_plain_message_and_the_request_are_still_read(self):
-        engine = self.start(assign("ann", "edit", "write"), done(), done(),
+    def test_a_plain_message_and_the_request_are_not_guessed_by_keywords(self):
+        engine = self.start(assign("ann", "edit", "write"), done(),
                             request="写个小工具", write_approval="off")
         engine.send_message("@cat 看看 app.py")
         engine.send_message("最后请审查一下")
         self.assertEqual(engine.advance(), "waiting")
-        self.assertEqual(self.guards()[:2], [("report_check", "reject"),
-                                             ("report_check", "pause")])
+        self.assertEqual(self.guards(), [("finish_check", "pause")])
 
 
 # ---------------------------------------------------------------------------
@@ -810,7 +867,8 @@ class SplitReviewTest(LoopTestCase):
             done("ann 写了解析，cat 审查通过", ["a7"]))
         self.engine = Engine.start(self.runs_dir, "做一个 CSV 导入，最后审查一下",
                                    team(write_approval="off"), self.adapters(), self.workdir,
-                                   run_id="run-1", fsync=False, workspace=NoSnapshots())
+                                   run_id="run-1", fsync=False, workspace=NoSnapshots(),
+                                   review=True)
         engine = self.engine
         self.members["cat"].actions.append(lambda turn: engine.send_message(
             "拆开做，审查也算一块", mode="split"))
@@ -834,19 +892,46 @@ class PauseAndResumeTest(LoopTestCase):
     def write_and_test(self, *then, **guards):
         guards.setdefault("write_approval", "off")
         return self.start(assign("ann", "edit", "write"), assign("bob", "read", "test"),
-                          *then, request="写个小工具，最后请审查一下", **guards)
+                          *then, request="写个小工具，最后请审查一下", review=True, **guards)
 
-    def test_ending_the_run_at_the_pause_adds_no_facts(self):
+    def test_ending_the_run_at_the_pause_includes_facts(self):
         engine = self.write_and_test(done(), done())
         self.assertEqual(engine.advance(), "waiting")
         self.assertEqual(engine.state.pending.rule, "report_check")
         engine.reply("stop", "算了")
-        # The choice itself ends the run: no run_finished record, so no facts.
         self.assertEqual(engine.state.end, {"status": "stopped", "say": "算了"})
-        self.assertEqual(self.records(RecordType.RUN_FINISHED), [])
-        self.assertNotIn("checks", state_json(engine.state, None, {})["end"])
-        self.assertNotIn("checks", run_entry(engine.state))
+        expected = [{"step": "a4", "member": "bob", "name": "Bob", "role": "test",
+                     "status": "ok", "covers": ["a2"]}]
+        self.assertEqual(end_checks(engine.state), expected)
+        self.assertEqual(state_json(engine.state, None, {})["end"]["checks"], expected)
+        self.assertEqual(run_entry(engine.state)["checks"], expected)
+        reply_rec = self.records(RecordType.USER_REPLY)[-1]
+        self.assertIn("a4 test · Bob (bob) · checks a2 · finished",
+                      describe_record(reply_rec, engine.state)["what"])
         self.assert_replays()
+
+    def test_manual_stop_writes_facts_to_run_finished(self):
+        engine = self.start(assign("ann", "edit", "write"), assign("bob", "read", "test"),
+                            write_approval="off")
+        engine.advance()  # stops on exhausted dispatcher script -> dispatcher_error pause
+        self.assertEqual(engine.state.pending.kind, "dispatcher_error")
+        engine.stop("stopped manually")
+        expected = [{"step": "a4", "member": "bob", "name": "Bob", "role": "test",
+                     "status": "ok", "covers": ["a2"]}]
+        self.assertEqual(state_json(engine.state, None, {})["end"]["checks"], expected)
+        # Direct Engine.stop() when pending is None writes checks into RUN_FINISHED.
+        self.dispatcher.add(assign("ann", "edit", "write"), assign("bob", "read", "test"))
+        engine2 = Engine.start(self.runs_dir, "x", team(write_approval="off"),
+                               self.adapters(), self.workdir, run_id="run-2", fsync=False,
+                               workspace=NoSnapshots())
+        engine2.advance()
+        self.assertEqual(engine2.state.pending.kind, "dispatcher_error")
+        engine2.reply("retry")
+        self.assertIsNone(engine2.state.pending)
+        engine2.stop("done early")
+        self.assertEqual(engine2.state.status, "stopped")
+        self.assertEqual(end_data(engine2)["checks"], expected)
+        self.assertEqual(state_json(engine2.state, None, {})["end"]["checks"], expected)
 
     def test_sent_back_once_holds_across_a_resume(self):
         engine = self.write_and_test(done("x"))
@@ -861,26 +946,72 @@ class PauseAndResumeTest(LoopTestCase):
         self.assertEqual(engine.state.pending.rule, "report_check")
         self.assert_replays()
 
-    def test_finishing_anyway_holds_across_a_resume_and_a_finish_check(self):
+    def test_merged_pause_holds_across_a_resume_and_approves_in_one_step(self):
         engine = self.start(assign("ann", "edit", "write"), done("x"), done("y"),
-                            request="写个小工具，最后请审查一下", write_approval="off")
+                            request="写个小工具，最后请审查一下", review=True, write_approval="off")
         self.assertEqual(engine.advance(), "waiting")
         self.assertEqual(engine.state.pending.rule, "report_check")
+        self.assertIn("changes without a review or test by another member (a2 by ann)",
+                      engine.state.pending.reason)
         engine = self.resume()
         engine.reply("approve")
-        # The change is still unchecked: the finish check asks next.
-        self.assertEqual(engine.advance(), "waiting")
-        self.assertEqual(engine.state.pending.rule, "finish_check")
-        self.assertTrue(engine.state.report_check_approved)
-        engine.reply("back")
-        self.dispatcher.add(assign("bob", "read", "test"), done("bob 测试通过，没有审查"))
-        engine = self.resume()
+        # Approving the merged pause finishes at once (no second finish_check pause).
         self.assertTrue(engine.state.report_check_approved)
         self.assertEqual(engine.advance(), "finished")
         self.assertEqual([g for g in self.guards() if g[0] == "report_check"],
                          [("report_check", "reject"), ("report_check", "pause")])
         self.assertTrue(replay(read_log(engine.log.path).records).report_check_approved)
         self.assert_replays()
+
+    def test_back_at_merged_pause_still_enforces_finish_check_later(self):
+        engine = self.start(assign("ann", "edit", "write"), done("x"), done("y"),
+                            request="写个小工具", review=True, write_approval="off")
+        self.assertEqual(engine.advance(), "waiting")
+        self.assertEqual(engine.state.pending.rule, "report_check")
+        engine.reply("back")
+        self.dispatcher.add(assign("bob", "read", "test"), done("bob 测试通过，没有审查"))
+        self.assertEqual(engine.advance(), "waiting")
+        # Now finish_check is satisfied by bob's test; only report_check pauses.
+        self.assertEqual(engine.state.pending.rule, "report_check")
+        self.assertNotIn("changes without a review or test", engine.state.pending.reason)
+        engine.reply("approve")
+        self.assertEqual(engine.advance(), "finished")
+
+
+class NoToolActivityTest(LoopTestCase):
+    def test_metadata_only_review_sets_no_tool_activity(self):
+        self.members["cat"].steps = ["sandbox read-only, approval never, effort medium"]
+        engine = self.start(assign("ann", "edit", "write"), review("cat"),
+                            done("cat 审查了", ["a4"]), write_approval="off")
+        self.assertEqual(engine.advance(), "finished")
+        fact = end_data(engine)["checks"][0]
+        self.assertTrue(fact["no_tool_activity"])
+        self.assertIn("no file-read or tool activity observed", fact_text(fact))
+
+    def test_real_tool_step_or_attach_omits_no_tool_activity(self):
+        self.members["cat"].steps = ["sandbox read-only, approval never, effort medium",
+                                     "command git diff"]
+        engine = self.start(assign("ann", "edit", "write"), review("cat"),
+                            done("cat 审查了", ["a4"]), write_approval="off")
+        self.assertEqual(engine.advance(), "finished")
+        self.assertNotIn("no_tool_activity", end_data(engine)["checks"][0])
+
+        self.members["cat"].steps = ["asked for model gpt-5"]
+        self.dispatcher.add(assign("ann", "edit", "write"), review("cat", attach=["a2"]),
+                            done("cat 审查了", ["a4"]))
+        engine2 = Engine.start(self.runs_dir, "x", team(write_approval="off"),
+                               self.adapters(), self.workdir, run_id="run-2", fsync=False,
+                               workspace=NoSnapshots())
+        self.assertEqual(engine2.advance(), "finished")
+        self.assertNotIn("no_tool_activity", end_data(engine2)["checks"][0])
+
+    def test_failed_review_omits_no_tool_activity(self):
+        self.members["cat"].steps = ["permission mode plan"]
+        self.members["cat"].fail = ErrorEvent(ErrorCategory.OTHER, "boom")
+        engine = self.start(assign("ann", "edit", "write"), review("cat"),
+                            done("失败了"), write_approval="off", finish_check="warn")
+        self.assertEqual(engine.advance(), "finished")
+        self.assertNotIn("no_tool_activity", end_data(engine)["checks"][0])
 
 
 # ---------------------------------------------------------------------------
@@ -1048,19 +1179,22 @@ class PageTest(unittest.TestCase):
             dict(FACT, step="a6", member="bob", name="Bob", role="test", status="error",
                  covers=["a2", "a5"], error="the tool crashed"),
             dict(FACT, step="a8", covers=[]),
+            dict(FACT, step="a10", no_tool_activity=True),
         ])
         self.assertEqual(out["zh"]["label"], "引擎按日志记录的审查与测试")
         self.assertEqual(out["zh"]["items"], [
             "a4 Review · Cat（cat） · 检查 a2 · 完成",
             "a2 Review · Cat（cat） · 没有检查任何改动 · 完成",
             "a6 Test · Bob（bob） · 检查 a2、a5 · 失败（the tool crashed）",
-            "a8 Review · Cat（cat） · 完成"])
+            "a8 Review · Cat（cat） · 完成",
+            "a10 Review · Cat（cat） · 检查 a2 · 完成 · 未观察到读文件或工具调用记录"])
         self.assertEqual(out["en"]["label"], "Reviews and tests recorded by the engine from the log")
         self.assertEqual(out["en"]["items"], [
             "a4 Review · Cat (cat) · checks a2 · finished",
             "a2 Review · Cat (cat) · checked none of the changes · finished",
             "a6 Test · Bob (bob) · checks a2, a5 · failed (the tool crashed)",
-            "a8 Review · Cat (cat) · finished"])
+            "a8 Review · Cat (cat) · finished",
+            "a10 Review · Cat (cat) · checks a2 · finished · no file-read or tool activity observed"])
         self.assertIsNone(run_check_facts([])["en"])
         self.assertIsNone(run_check_facts(None)["zh"])
 

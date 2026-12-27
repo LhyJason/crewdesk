@@ -36,6 +36,7 @@ from crewdesk.engine.guards import (
     KeptReader,
     checkers_by_change,
     counts_dollars,
+    end_checks,
     fact_text,
     kept_source,
     last_dispatcher_turn,
@@ -185,13 +186,13 @@ def _rules_text(config: RunConfig, state: RunState) -> str:
         "- Before you finish, changes should have been reviewed or tested by another member; "
         "otherwise the user is warned.",
     ]
-    lines += _review_rules(config)
+    lines += _review_rules(config, state)
     lines.append("A decision that breaks a rule is rejected and you are told why.")
     return "\n".join(lines)
 
 
-def _review_rules(config: RunConfig) -> List[str]:
-    """What the dispatcher is told about reviews the user asks for and
+def _review_rules(config: RunConfig, state: Optional[RunState] = None) -> List[str]:
+    """What the dispatcher is told about reviews the user required and
     about its final report."""
     role = review_role(config)
     with_role = f"with the role {role.id}" if role is not None else "with a role marked [checks]"
@@ -211,14 +212,21 @@ def _review_rules(config: RunConfig) -> List[str]:
         "- In your final report, say that a member reviewed or tested something only if that "
         "member's step did it. If a review or test failed, or the user did not agree to it, say "
         "so plainly. List the steps your report relies on in \"checks\" of the finish: each "
-        "must be a review or test step you assigned that finished well. The engine adds the "
-        "reviews and tests from the log under your report.",
+        "must be a review or test step (assigned by you, or directly by the user with @name and "
+        "a [checks] role) that finished well. The engine adds the reviews and tests from the "
+        "log under your report.",
     ]
-    if role is not None:
-        lines.append(
-            "- If the user asked for a review and no member has finished a step with the role "
-            f"{role.id} after the last change, finishing is rejected once; if you finish again "
-            f"without one, {then}.")
+    if state is not None and state.review_required and role is not None:
+        if state.review_by is not None:
+            lines.append(
+                f"- REQUIRED REVIEW: the user required a review by {state.review_by!r} with the "
+                f"role {role.id} after the last change. Finishing without one is rejected once; "
+                f"if you finish again without it, {then} (along with any other finish checks).")
+        else:
+            lines.append(
+                f"- REQUIRED REVIEW: the user required an independent review with the role "
+                f"{role.id} after the last change. Finishing without one is rejected once; if "
+                f"you finish again without it, {then} (along with any other finish checks).")
     return lines
 
 
@@ -357,14 +365,22 @@ def transcript(records: Iterable[LogRecord], state: RunState, limit: int) -> str
         d = r.data
         t = r.type
         if t == RecordType.RUN_STARTED and d.get("mode") in (None, "normal"):
+            rev = d.get("review")
+            rev_note = (f" (review required by {rev})" if isinstance(rev, str)
+                        else " (review required)" if rev is True else "")
             if d.get("to"):
+                role_note = f", role {d['role']}" if d.get("role") else ""
                 out.append(f"[{r.seq}] The user started the run with a direct assignment of "
-                           f"{d['to']} at level {d['level']} (message m1):\n{d['request']}")
+                           f"{d['to']} at level {d['level']}{role_note} (message m1){rev_note}:\n"
+                           f"{d['request']}")
             else:
-                out.append(f"[{r.seq}] The user asked:\n{d['request']}")
+                out.append(f"[{r.seq}] The user asked{rev_note}:\n{d['request']}")
         elif t == RecordType.RUN_STARTED and d.get("mode") not in (None, "normal"):
+            rev = d.get("review")
+            rev_note = (f" (review required by {rev})" if isinstance(rev, str)
+                        else " (review required)" if rev is True else "")
             out.append(f"[{r.seq}] The user started the run with a {mode_words(d)} (message "
-                       f"m1):\n{d['request']}")
+                       f"m1){rev_note}:\n{d['request']}")
         elif t == RecordType.USER_MESSAGE and d["mode"] != "normal":
             out.append(f"[{r.seq}] The user sent a {mode_words(d)} (message "
                        f"{d['message_id']}):\n{d['text']}")
@@ -374,8 +390,9 @@ def transcript(records: Iterable[LogRecord], state: RunState, limit: int) -> str
                 out.append(f"[{r.seq}] {line}")
         elif t == RecordType.USER_MESSAGE:
             if d.get("to"):
+                role_note = f", role {d['role']}" if d.get("role") else ""
                 out.append(f"[{r.seq}] The user assigned {d['to']} directly at level "
-                           f"{d['level']} (message {d['message_id']}):\n{d['text']}")
+                           f"{d['level']}{role_note} (message {d['message_id']}):\n{d['text']}")
             else:
                 out.append(f"[{r.seq}] The user wrote to you (message {d['message_id']}):\n"
                            f"{d['text']}")
@@ -594,7 +611,9 @@ def _message_line(m: UserMessage, state: Optional[RunState] = None) -> str:
         what = {"queued": "waiting for its turn", "started": f"carried out as {m.assignment}",
                 "refused": f"refused by a guard: {m.reason}",
                 "dropped": "dropped by the user"}.get(m.status, m.status)
-        return f"- {m.id}, a direct assignment of {m.to} at level {m.level} ({what}): {m.text}"
+        role_note = f", role {m.role}" if m.role else ""
+        return (f"- {m.id}, a direct assignment of {m.to} at level {m.level}{role_note} ({what}): "
+                f"{m.text}")
     return f"- {m.id}: {m.text}"
 
 
@@ -741,13 +760,18 @@ def message_brief(config: RunConfig, state: RunState, message: UserMessage) -> s
     member = config.member(message.to or "")
     name = member.name if member else message.to
     level = Level(message.level)
+    role = config.role(message.role) if message.role else None
     first = message.seq == 1  # the run's own request
     parts = [
         f"You are {name}, one member of a team of AI assistants working on a task for a user. "
         "The user wrote to you directly (not through the dispatcher); this is your part.",
-        f"## Permission level: {level.value}\n{LEVEL_MEANINGS[level]}. "
-        "The engine enforces this; do not try to work around it.",
     ]
+    if role is not None:
+        parts.append(f"## Role: {role.id}\n{role.prompt}")
+    elif message.role:
+        parts.append(f"## Role: {message.role}")
+    parts.append(f"## Permission level: {level.value}\n{LEVEL_MEANINGS[level]}. "
+                 "The engine enforces this; do not try to work around it.")
     parts += _user_parts(state, skip_request=first)
     removed = removed_note(state, by_user=True)
     if removed:
@@ -1163,12 +1187,20 @@ def describe_record(record: LogRecord, state: Optional[RunState] = None) -> Dict
     t = record.type
     src = record.source.value
     if t == RecordType.RUN_STARTED and d.get("mode") not in (None, "normal"):
-        return {"who": src, "what": f"request (m1, a {mode_words(d)}): {d['request']}"}
+        rev = d.get("review")
+        rev_note = (f", review required by {rev}" if isinstance(rev, str)
+                    else ", review required" if rev is True else "")
+        return {"who": src, "what": f"request (m1, a {mode_words(d)}{rev_note}): {d['request']}"}
     if t == RecordType.RUN_STARTED:
+        rev = d.get("review")
+        rev_note = (f", review required by {rev}" if isinstance(rev, str)
+                    else ", review required" if rev is True else "")
         if d.get("to"):
+            role_note = f", role {d['role']}" if d.get("role") else ""
             return {"who": src, "what": f"request (m1, assigned to {d['to']} at level "
-                                        f"{d['level']}): {d['request']}"}
-        return {"who": src, "what": f"request: {d['request']}"}
+                                        f"{d['level']}{role_note}{rev_note}): {d['request']}"}
+        return {"who": src, "what": f"request" + (f" ({rev_note[2:]})" if rev_note else "")
+                + f": {d['request']}"}
     if t == RecordType.USER_MESSAGE and d["mode"] != "normal":
         return {"who": src, "what": f"message {d['message_id']}, a {mode_words(d)}: {d['text']}"}
     if t == RecordType.MODE:
@@ -1177,8 +1209,9 @@ def describe_record(record: LogRecord, state: Optional[RunState] = None) -> Dict
         return {"who": src, "what": _mode_line(state, d)}
     if t == RecordType.USER_MESSAGE:
         if d.get("to"):
+            role_note = f", role {d['role']}" if d.get("role") else ""
             return {"who": src, "what": f"message {d['message_id']} to {d['to']} (level "
-                                        f"{d['level']}): {d['text']}"}
+                                        f"{d['level']}{role_note}): {d['text']}"}
         return {"who": src, "what": f"message {d['message_id']}: {d['text']}"}
     if t == RecordType.DECISION:
         dec = d["decision"]
@@ -1247,7 +1280,13 @@ def describe_record(record: LogRecord, state: Optional[RunState] = None) -> Dict
     if t == RecordType.USER_REPLY:
         note = f": {d['text']}" if d.get("text") else ""
         value = f" {d['value']:g}" if d.get("value") is not None else ""
-        return {"who": src, "what": f"{d['choice']}{value}{note}"}
+        what = f"{d['choice']}{value}{note}"
+        if d["choice"] == "stop" and state is not None:
+            facts = end_checks(state)
+            if facts:
+                what += "\nReviews and tests recorded by the engine:\n" + "\n".join(
+                    "- " + fact_text(f) for f in facts)
+        return {"who": src, "what": what}
     if t == RecordType.RUN_RESUMED:
         return {"who": src, "what": "run resumed"}
     if t == RecordType.RUN_FINISHED:

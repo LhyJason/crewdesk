@@ -908,5 +908,63 @@ class ServeTest(TempDirTestCase):
             self.assertIn("Windows browser", server.open_browser("http://127.0.0.1:1/"))
 
 
+class ReviewAndRoleApiTest(ServerTestCase):
+    def test_settings_preview_start_and_message_with_review_and_role(self):
+        status, settings = self.c.get("/api/settings")
+        self.assertEqual(status, 200)
+        self.assertTrue(settings["has_review_role"])
+        self.assertTrue(any(r["id"] == "review" for r in settings["check_roles"]))
+
+        # Bad review & bad role are refused before anything starts.
+        self.assert_refused(self.c.post("/api/preview", {
+            "project": self.workdir, "request": "x", "review": "nobody"}), 400, "bad_review")
+        self.assert_refused(self.c.post("/api/preview", {
+            "project": self.workdir, "request": "@cat check", "role": "implement"}),
+            400, "bad_role")
+        self.assert_refused(self.c.post("/api/preview", {
+            "project": self.workdir, "request": "plain request", "role": "review"}),
+            400, "role_without_member")
+
+        # Preview returns review and direct.role.
+        status, preview = self.c.post("/api/preview", {
+            "project": self.workdir, "request": "@cat check", "level": "read",
+            "role": "review", "review": "cat"})
+        self.assertEqual(status, 200, preview)
+        self.assertEqual(preview["review"], "cat")
+        self.assertEqual(preview["direct"], {"member": "cat", "level": "read", "role": "review"})
+
+        # Normal run with review="cat", then direct message with role="review".
+        settings_obj = json.loads(json.dumps(SETTINGS))
+        settings_obj["guards"] = {"write_approval": "off"}
+        self.write_settings(settings_obj)
+        self.dispatcher.add(assign("ann", "edit", "write"), finish("done"),
+                            finish("still no review"))
+        status, started = self.c.post("/api/runs", {
+            "project": self.workdir, "request": "fix bug", "review": "cat"})
+        self.assertEqual(status, 201, started)
+        run_id = started["run_id"]
+        state = self.c.wait_pause(run_id)
+        self.assertEqual(state["review"], "cat")
+        self.assertEqual(state["pending"]["rule"], "report_check")
+        self.assertTrue(any(r["id"] == "review" for r in state["check_roles"]))
+
+        # Send direct @cat review with role="review" while paused (read-only allowed).
+        status, msg_res = self.c.post(f"/api/runs/{run_id}/message", {
+            "text": "@cat review the change", "level": "read", "role": "review"})
+        self.assertEqual(status, 200, msg_res)
+        self.assertEqual(msg_res["role"], "review")
+        state = self.c.wait(run_id, lambda s: any(
+            m["id"] == msg_res["message_id"] and m["status"] == "started" for m in s["messages"]))
+        self.assertEqual(state["messages"][0]["role"], "review")
+
+        # Stop manually and verify stopped run state_json exposes check facts.
+        status, stopped = self.c.post(f"/api/runs/{run_id}/stop", {})
+        self.assertEqual(status, 200, stopped)
+        state = self.c.wait(run_id, lambda s: s["end"] is not None)
+        self.assertEqual(state["status"], "stopped")
+        self.assertEqual(state["end"]["checks"][0]["member"], "cat")
+        self.assertEqual(state["end"]["checks"][0]["role"], "review")
+
+
 if __name__ == "__main__":
     unittest.main()

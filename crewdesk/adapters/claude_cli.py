@@ -204,6 +204,8 @@ class ClaudeTranslator(Translator):
         if not isinstance(obj, dict):
             return ()
         kind = obj.get("type")
+        if kind in ("system", "stream_event", "assistant", "user", "rate_limit_event", "result"):
+            self.recognise()
         if kind == "system":
             return self._system(obj)
         if kind == "stream_event":

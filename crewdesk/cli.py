@@ -71,6 +71,7 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Seque
 from crewdesk import __version__
 from crewdesk.adapters.base import Adapter
 from crewdesk.engine.gitsafe import GitError, init_repo
+from crewdesk.engine.guards import validate_review_request
 from crewdesk.engine.log import (
     EventLog,
     LogError,
@@ -108,6 +109,7 @@ from crewdesk.protocol import (
     LogRecord,
     Member,
     PauseKind,
+    ProtocolError,
     RecordType,
     Rule,
     RunConfig,
@@ -159,6 +161,7 @@ class Console:
         self.input_fn = input_fn
         self.verbose = verbose
         self.state: Optional[RunState] = None  # for details of finished assignments
+        self.last_interrupt = False
 
     def say(self, text: str = "") -> None:
         self.out.write(text + "\n")
@@ -166,9 +169,14 @@ class Console:
 
     def ask(self, prompt: str) -> Optional[str]:
         """One line from the user; None on end of input or Ctrl-C."""
+        self.last_interrupt = False
         try:
             return self.input_fn(prompt)
-        except (EOFError, KeyboardInterrupt):
+        except KeyboardInterrupt:
+            self.last_interrupt = True
+            self.say()
+            return None
+        except EOFError:
             self.say()
             return None
 
@@ -265,9 +273,9 @@ def handle_pause(console: Console, engine: Engine) -> bool:
             engine.reply(Choice.STOP)
             return True
         note = console.ask(NOTE_PROMPT)
-        if note is None:
+        if note is None and console.last_interrupt:
             return False
-        engine.reply(Choice.CONTINUE, note.strip() or None)
+        engine.reply(Choice.CONTINUE, note.strip() or None if note is not None else None)
         return True
 
     help_text = dict(CHOICE_HELP)
@@ -321,9 +329,9 @@ def handle_pause(console: Console, engine: Engine) -> bool:
     if choice in (Choice.BACK, Choice.RETRY, Choice.APPROVE, Choice.APPROVE_RUN, Choice.RAISE,
                   Choice.STOP):
         raw = console.ask(NOTE_PROMPT)
-        if raw is None:
+        if raw is None and console.last_interrupt:
             return False
-        note = raw.strip() or None
+        note = raw.strip() or None if raw is not None else None
     engine.reply(choice, note, value)
     return True
 
@@ -504,6 +512,7 @@ def member_checks(settings: Settings,
         levels = [lv.value for lv in adapter.supported_levels() if lv.within(member.ceiling)]
         hint = getattr(adapter, "login_hint", None)
         out.append({"member": member.id, "name": member.name, "adapter": member.adapter,
+                    "kind": getattr(adapter, "kind", None),
                     "missing": False, "installed": found.installed, "signed_in": found.signed_in,
                     "version": found.version, "levels": levels, "detail": found.detail,
                     "login_hint": hint() if callable(hint) else None,
@@ -722,10 +731,14 @@ def request_lines(request: str) -> List[str]:
 
 
 def start_screen(request: str, config: RunConfig, settings_file: str,
-                 dispatcher_from_flag: bool) -> List[str]:
+                 dispatcher_from_flag: bool, review: Optional[object] = None) -> List[str]:
     """Everything shown before a run starts: the request first, then the models."""
-    return (request_lines(request) + [""]
-            + model_overview(config, settings_file, dispatcher_from_flag))
+    lines = request_lines(request)
+    if isinstance(review, str) and review:
+        lines += ["", f"Review required before finishing: by {review} (role \"review\")"]
+    elif review is True:
+        lines += ["", "Review required before finishing: by any independent member (role \"review\")"]
+    return lines + [""] + model_overview(config, settings_file, dispatcher_from_flag)
 
 
 def cmd_run(args, console: Console, factory: Optional[AdapterFactory]) -> int:
@@ -741,6 +754,12 @@ def cmd_run(args, console: Console, factory: Optional[AdapterFactory]) -> int:
         return EXIT_USAGE
     settings = _settings(args)
     config = settings.run_config(args.dispatcher)
+    raw_review = args.reviewer if args.reviewer is not None else (True if args.review else None)
+    try:
+        review = validate_review_request(config, raw_review)
+    except ProtocolError as exc:
+        console.say(f"crewdesk: {exc}")
+        return EXIT_USAGE
     adapters = _adapters(settings, config, factory)
     if find_git_dirs(project) is None and not offer_git_init(console, project):
         return EXIT_USAGE
@@ -752,12 +771,13 @@ def cmd_run(args, console: Console, factory: Optional[AdapterFactory]) -> int:
     # Shown, not asked: the run starts right after. --yes
     # changes nothing any more.
     for line in start_screen(request, config, args.settings or settings_path(args.home),
-                             bool(args.dispatcher)):
+                             bool(args.dispatcher), review=review):
         console.say(line)
     engine = Engine.start(runs_dir(args.home), request, config, adapters, project,
                           record_runs=settings.project_record_runs,
                           kept_limit=settings.project_record_kept,
-                          kept_chars=settings.project_record_kept_chars, on_record=console.show)
+                          kept_chars=settings.project_record_kept_chars,
+                          review=review, on_record=console.show)
     console.say(f"Run {engine.state.run_id}; log: {engine.log.path}")
     with RunLock(runs_dir(args.home), engine.state.run_id) as lock:
         lock.acquire()
@@ -1313,6 +1333,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("task", nargs="+", help="what to do (\"-\" reads it from stdin)")
     p.add_argument("--project", help="project folder (default: the current folder)")
     p.add_argument("--dispatcher", help="member id of the dispatcher for this run")
+    p.add_argument("--review", action="store_true",
+                   help="require an independent review step before finishing")
+    p.add_argument("--reviewer", metavar="MEMBER",
+                   help="require MEMBER to finish a review step before finishing")
     p.add_argument("-y", "--yes", action="store_true",
                    help="no effect, kept so older commands still work: a run starts without "
                         "asking anyway (it never answers the offer to run git init)")

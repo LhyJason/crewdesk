@@ -738,6 +738,7 @@ process.stdin.on('end', async () => {
     for (const b of buttons.filter((b) => b.textContent === TEXT[lang].checkAgain)) b.on.click();
     const res = {
       rows: rows.map((r) => ({ cls: r.className, text: r.textContent,
+        cells: r.all((n) => n.tag === 'td').map((n) => n.textContent),
         code: r.all((n) => n.tag === 'code').map((n) => n.textContent),
         items: r.all((n) => n.tag === 'li').map((n) => n.textContent),
         buttons: r.all((n) => n.tag === 'button').map((n) => n.textContent),
@@ -1137,6 +1138,42 @@ class LoadChecksTest(unittest.TestCase):
         self.assertFalse(res["notice"]["hidden"])
         self.assertIsNone(res["okThrew"])
         self.assertTrue(res["afterOk"])
+
+
+class ApiMemberKindTest(TempDirTestCase):
+    def test_member_checks_include_adapter_kind(self):
+        home = os.path.join(self.tmp, "home")
+        os.makedirs(home)
+        cfg = Settings.from_json(settings_obj(
+            [("cli_m", "c"), ("api_m", "a")],
+            adapters={
+                "c": {"type": "claude-cli", "command": fake_command("fake_claude")},
+                "a": {"type": "openai-compatible", "base_url": "https://api.example/v1",
+                      "model": "m", "key_env": "CREWDESK_TEST_UNSET_API_KEY"},
+            }))
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CREWDESK_TEST_UNSET_API_KEY", None)
+            rows = cli.member_checks(cfg)
+        by_id = {r["member"]: r for r in rows}
+        self.assertEqual(by_id["cli_m"]["kind"], "cli")
+        self.assertEqual(by_id["api_m"]["kind"], "api")
+
+    @unittest.skipIf(NODE is None, "Node.js is not installed")
+    def test_api_member_shows_dash_for_installed_and_version(self):
+        api_row = dict(row("api_m", "openai", True, {"kind": "env", "env": "K"}, installed=True),
+                       kind="api", version=None)
+        cli_row = dict(row("cli_m", "claude-cli", True, CLAUDE_HINT, installed=True),
+                       kind="cli", version="1.2.3")
+        checks = {"ok": True, "cached": False, "checked_at": "2030-01-02T03:04:05+00:00",
+                  "members": [api_row, cli_row]}
+        out = run_checks_page(checks, {"wsl": False, "distro": None})
+        for lang, yes in (("zh", "是"), ("en", "Yes")):
+            api_cells = out[lang]["rows"][0]["cells"]
+            cli_cells = out[lang]["rows"][1]["cells"]
+            self.assertEqual(api_cells[1], "—")
+            self.assertEqual(api_cells[3], "—")
+            self.assertEqual(cli_cells[1], yes)
+            self.assertEqual(cli_cells[3], "1.2.3")
 
 
 if __name__ == "__main__":

@@ -75,6 +75,7 @@ KNOWN_CONFIG_KEYS = frozenset({
     "approval_policy", "sandbox_mode", "sandbox_workspace_write.network_access",
     "model_reasoning_effort", "analytics.enabled", "feedback.enabled", "otel.exporter",
     "otel.trace_exporter", "otel.metrics_exporter", "check_for_update_on_startup",
+    "default_permissions", "permissions.crewdesk",
 })
 
 
@@ -283,7 +284,16 @@ def main(argv):
             sys.stderr.write(f"Error: unknown configuration field `{name}` for -c/--config. "
                              "Use a dedicated flag or set the key in config.toml.\n")
             return 1
-    sandbox = opts.get("sandbox") or config_value(opts, "sandbox_mode") or "read-only"
+    default_perm = config_value(opts, "default_permissions")
+    if default_perm is not None:
+        if opts.get("sandbox") or config_value(opts, "sandbox_mode"):
+            sys.stderr.write("Error: default_permissions cannot be combined with "
+                             "--sandbox or sandbox_mode\n")
+            return 2
+        profile_cfg = config_value(opts, f"permissions.{default_perm}") or ""
+        sandbox = "workspace-write" if 'extends=":workspace"' in str(profile_cfg) else "read-only"
+    else:
+        sandbox = opts.get("sandbox") or config_value(opts, "sandbox_mode") or "read-only"
     prompt = ""
     if positionals[-1:] == ["-"]:
         prompt = sys.stdin.buffer.read().decode("utf-8")

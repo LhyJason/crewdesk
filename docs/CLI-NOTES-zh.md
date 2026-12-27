@@ -288,8 +288,8 @@ DeepSeek Harness，实测版本 0.2.2-rc.5（2026-12-06，WSL）。
 - 副作用（实测）：`~/.dsh/sessions/` 和 `~/.dsh/storages/` 下按项目路径留会话；每次启动会重写 `~/.dsh/profiles/headless/cordis.yml`（内容只是空列表）。
 - 断网（实测）：WSL 断网时 dsh 只报了 `DeepSeek Messages transport failed (TRANSPORT)`。CrewDesk 把这句识别为 `network` 错误，并在后面加上检查网络和 WSL VPN 的提示（见 [WSL 与 VPN](#wsl-与-vpn)）。
 - 真机稳定性观察（实测，2026-12-20，dsh `0.2.2-rc.5` + `deepseek-v4-pro` 当调度者）：
-  - 偶发 `dsh turn ended: no reason` 中断（`final` 事件缺有效 `reason.kind`）。
-  - 遇到过单轮陷入内部工具死循环（565 步）；因为 dsh 持续输出 `step_start` 事件，会不断重置 CrewDesk 的 15 分钟空闲超时而不会自动停下。CrewDesk 目前对单轮设 15 分钟空闲超时、60 分钟总时长上限；遇到死循环时可在网页点"停止服务"/"结束任务"（或在命令行按 Ctrl-C）手动打断，再恢复任务或换模型。
+  - 偶发 `dsh turn ended: no reason` 中断（`final` 事件缺有效 `reason.kind`）。CrewDesk 仍按错误处理（即使 `text` 非空也不当成功），现在会附加脱敏后的诊断摘要（原始 `reason`/额外键、工具调用次数、最后一次工具/状态/错误、文本长度）。
+  - 遇到过单轮陷入内部工具死循环（565 步）；因为 dsh 持续输出 `step_start` 事件，会不断重置 CrewDesk 的 15 分钟空闲超时而不会自动停下。CrewDesk 现已加入可配置的单轮总超时（`dispatcher_timeout_seconds` 默认 300 秒、`work_timeout_seconds` 默认 3600 秒）、内部步数熔断（`max_dispatcher_turn_steps` 默认 30、`max_work_turn_steps` 默认 150）以及 `usage` 流式预算熔断（已由单元测试覆盖，尚未用真实 `dsh` 死循环复测）；也可在网页点"停止服务"/"结束任务"（或在命令行按 Ctrl-C）手动打断，再恢复任务或换模型。
 
 ### 验证程度小结
 

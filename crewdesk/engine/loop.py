@@ -41,7 +41,7 @@ from __future__ import annotations
 
 import os
 import threading
-from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from crewdesk.adapters.base import Adapter
 from crewdesk.engine.decision import DecisionError, extract_decision
@@ -57,6 +57,7 @@ from crewdesk.engine.guards import (
     is_check,
     member_levels,
     open_parts,
+    validate_review_request,
 )
 from crewdesk.engine.log import (
     EventLog,
@@ -94,6 +95,7 @@ from crewdesk.protocol import (
     Level,
     LogRecord,
     PauseKind,
+    ProtocolError,
     RecordType,
     Rule,
     RunConfig,
@@ -168,7 +170,7 @@ class Engine(ModesMixin):
         # (``send_message``) lands between two steps, never inside one.
         self.lock = threading.RLock()
         self.executor = Executor(log, self.adapters, state=self.state, on_record=self._seen,
-                                 lock=self.lock)
+                                 lock=self.lock, config=self.config)
 
     # -- creating and resuming runs ---------------------------------------------
 
@@ -178,6 +180,7 @@ class Engine(ModesMixin):
               fsync: bool = True, record_runs: int = DEFAULT_RECORD_RUNS,
               kept_limit: int = DEFAULT_KEPT, kept_chars: int = DEFAULT_KEPT_CHARS,
               direct: Optional[Target] = None, mode: Optional[ModeRequest] = None,
+              review: Union[bool, str, None] = None,
               **kwargs) -> "Engine":
         """Create a run. Its project record (earlier runs of the same project,
         ``record_runs`` of them in full; the project's kept replies, at most
@@ -190,9 +193,15 @@ class Engine(ModesMixin):
         ``direct`` makes the request the user's direct assignment of a
         member (a first message "@name ..."); it is checked against the
         settings before anything is written. ``mode`` makes it a debate,
-        race or split (message m1), checked the same way."""
+        race or split (message m1), checked the same way. ``review`` marks
+        the run as requiring a review (True for any independent member, or a
+        member id)."""
         if direct is not None and mode is not None:
             raise EngineError("a run starts with a direct assignment or a mode, not both")
+        try:
+            checked_review = validate_review_request(config, review)
+        except ProtocolError as exc:
+            raise EngineError(str(exc)) from None
         if mode is not None:
             levels = member_levels(config, adapters, kwargs.get("platform"))
             ws = kwargs.get("workspace")
@@ -211,7 +220,7 @@ class Engine(ModesMixin):
             levels = member_levels(config, adapters, kwargs.get("platform"))
             try:
                 checked = direct_target(request, config, levels, member=direct.member,
-                                        level=direct.level.value)
+                                        level=direct.level.value, role=direct.role)
             except MessageError as exc:
                 raise EngineError(str(exc)) from None
             if checked is None:  # pragma: no cover - a member was given
@@ -220,10 +229,15 @@ class Engine(ModesMixin):
         run_id = run_id or new_run_id()
         project_record = start_record(runs_dir, workdir, record_runs, run_id,
                                       kept_limit=kept_limit, kept_chars=kept_chars)
+        direct_data = None
+        if direct is not None:
+            direct_data = {"to": direct.member, "level": direct.level.value}
+            if direct.role:
+                direct_data["role"] = direct.role
         log = EventLog.create(runs_dir, run_id, request, source=Source.USER, fsync=fsync,
-                              direct=None if direct is None else
-                              {"to": direct.member, "level": direct.level.value},
-                              mode=None if mode is None else mode.to_json())
+                              direct=direct_data,
+                              mode=None if mode is None else mode.to_json(),
+                              review=checked_review)
         engine = cls(log, config, adapters, **kwargs)
         on_record = engine.on_record
         if on_record is not None:
@@ -342,7 +356,8 @@ class Engine(ModesMixin):
             return self.state.pending is None and mode is None, None, None
         if mode is not None and mode.engine_driven:
             return False, None, None
-        decision = AssignDecision(to=msg.to, brief=msg.text, level=Level(msg.level))
+        decision = AssignDecision(to=msg.to, brief=msg.text, level=Level(msg.level),
+                                  role=msg.role)
         # The user's own assignment, never the dispatcher's (no self_assign).
         trigger = check_assign(self.state, self.ctx, decision, msg.approved, by_dispatcher=False)
         if self.state.pending is not None:
@@ -369,11 +384,13 @@ class Engine(ModesMixin):
 
     def send_message(self, text: str, member: Optional[str] = None,
                      level: Optional[str] = None, mode: str = "normal", *,
+                     role: Optional[str] = None,
                      members=None, comparer=DEFAULT, split: Optional[str] = None,
                      parts=None) -> UserMessage:
         """Record a message of the user (it may come from another thread
         while the loop works). Everything is checked before it is written;
-        ``MessageError`` / ``EngineError`` say why it was not. ``mode``
+        ``MessageError`` / ``EngineError`` say why it was not. ``role`` gives
+        a direct assignment an optional [checks] role. ``mode``
         "debate", "race" or "split" takes its members from ``members`` (the
         ticks); a race also ``level`` and ``comparer`` (None: nobody
         compares), a split ``split`` and, written by the user, ``parts``."""
@@ -387,13 +404,18 @@ class Engine(ModesMixin):
                 raise MessageError("Members, a comparer and parts go with a debate, race or "
                                    "split, not with a normal message.", "bad_request")
             target = direct_target(text, self.config, self.ctx.levels, member=member,
-                                   level=level)
+                                   level=level, role=role)
             if target is not None:
                 extra = {"to": target.member, "level": target.level.value}
+                if target.role:
+                    extra["role"] = target.role
         else:
             if member is not None:
                 raise MessageError(f"A {mode} takes its members from the ticks, not from "
                                    "@name; nothing was sent.", "mode_with_name")
+            if role is not None and role != "":
+                raise MessageError("A role only goes with a direct assignment (@name).",
+                                   "role_without_member")
             request = mode_request(text, mode, self.config, self.ctx.levels, members=members,
                                    level=level, comparer=comparer, split=split, parts=parts,
                                    snapshot_problem=self._snapshot_problem)
@@ -430,7 +452,8 @@ class Engine(ModesMixin):
         # dispatcher_effort), else the member's.
         model, effort = config.dispatcher_turn_model()
         turn = Turn(member=member.id, brief="(written when the turn starts)", level=level,
-                    workdir=self.workdir, role="dispatcher", model=model, effort=effort)
+                    workdir=self.workdir, role="dispatcher", model=model, effort=effort,
+                    timeout_seconds=config.guards.dispatcher_timeout_seconds)
         # The prompt is written under the lock right before the turn is
         # recorded as started, so every message sent before is in it.
         result = self.executor.run_assignment(
@@ -507,6 +530,9 @@ class Engine(ModesMixin):
                         return
                     # A warning is recorded and the next check runs.
                     approved.append(trigger.rule)
+                    if trigger.rule == Rule.REPORT_CHECK and Rule.FINISH_CHECK not in approved:
+                        # A report_check warning also merges finish_check problems.
+                        approved.append(Rule.FINISH_CHECK)
                 data: JsonDict = {"status": "finished", "say": decision.say}
                 # The reviews and tests as the log has them, shown under the
                 # report (none: nothing is added).
@@ -552,7 +578,8 @@ class Engine(ModesMixin):
         turn = Turn(member=member.id, brief="(written when the assignment starts)",
                     level=decision.level, workdir=self.workdir, role=decision.role,
                     model=decision.model or member.model,
-                    effort=decision.effort or member.effort)
+                    effort=decision.effort or member.effort,
+                    timeout_seconds=self.config.guards.work_timeout_seconds)
         try:
             self.executor.run_assignment(
                 member, turn, source=Source.USER if message is not None else Source.DISPATCHER,
@@ -651,7 +678,11 @@ class Engine(ModesMixin):
             self._close_mode("you stopped the run")
             if self.state.pending is not None:  # pragma: no cover - closing never pauses
                 raise EngineError("this pause cannot be stopped")
-            self._record(RecordType.RUN_FINISHED, Source.USER, {"status": "stopped", "say": text})
+            data: JsonDict = {"status": "stopped", "say": text}
+            facts = check_facts(self.state, self.config)
+            if facts:
+                data["checks"] = facts
+            self._record(RecordType.RUN_FINISHED, Source.USER, data)
 
     # -- kept replies --------------------------------------------------------------
 

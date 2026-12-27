@@ -9,6 +9,7 @@
   const L = window.CREWDESK_LOGIC; // logic.js: the page's small decisions
   const TOKEN_KEY = "crewdesk.token";
   const LANG_KEY = "crewdesk.lang";
+  const THEME_KEY = "crewdesk.theme";
   const PROJECT_KEY = "crewdesk.lastProject";
   const RUN_KEY = "crewdesk.run";
   const SEEN_KEY = "crewdesk.seenPauses";
@@ -30,6 +31,7 @@
   const app = {
     token: null,
     lang: pickLang(),
+    theme: pickTheme(),
     banner: null,
     session: null,
     settings: null,
@@ -85,6 +87,46 @@
     const saved = localStorage.getItem(LANG_KEY);
     if (saved === "zh" || saved === "en") return saved;
     return (navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en";
+  }
+
+  function pickTheme() {
+    try {
+      return L.normalizeTheme(localStorage.getItem(THEME_KEY));
+    } catch (e) {
+      return "system";
+    }
+  }
+
+  function applyTheme() {
+    const mode = L.normalizeTheme(app.theme);
+    app.theme = mode;
+    if (mode === "system") delete document.documentElement.dataset.theme;
+    else document.documentElement.dataset.theme = mode;
+    const btn = document.getElementById("theme");
+    if (btn) {
+      btn.textContent = t("theme_" + mode);
+      btn.title = t("themeSwitchTitle");
+    }
+  }
+
+  function memberName(id) {
+    const s = app.settings;
+    if (s && s.ok && Array.isArray(s.members)) {
+      const m = s.members.find((x) => x && x.id === id);
+      if (m && typeof m.name === "string" && m.name.trim()) return m.name.trim();
+    }
+    return id;
+  }
+
+  function avatar(id, isDispatcher, small) {
+    const name = memberName(id);
+    const cls = "av av-t" + L.memberTone(id) + (isDispatcher ? " av-ring" : "") + (small ? " av-sm" : "");
+    return el("span", { class: cls, title: name === id ? id : name + " (" + id + ")",
+      "aria-hidden": "true", text: L.memberInitials(id, name) });
+  }
+
+  function userAvatar() {
+    return el("span", { class: "av av-user", "aria-hidden": "true", text: L.memberInitials("you", t("youLabel")) });
   }
 
   function t(key, ...args) {
@@ -304,7 +346,9 @@
     let data = null;
     try { data = await res.json(); } catch (e) { data = null; }
     if (res.status === 401) setBanner("badToken");
-    else if (app.banner === "serverGone") setBanner(null);
+    else if (app.banner === "serverGone") {
+      setBanner(app.session && app.session.stale ? "serverStale" : null);
+    }
     if (!res.ok) throw new ApiError(res.status, data);
     return data;
   }
@@ -325,6 +369,24 @@
       return [kind === "message" ? "statusWaitingMessage" : "statusWaiting", "waiting"];
     }
     return d.by === "here" ? ["statusRunning", "running"] : ["statusInterrupted", "away"];
+  }
+
+  async function loadSession() {
+    if (app.stopped || !app.token) return;
+    let data;
+    try {
+      data = await api("GET", "/api/session");
+    } catch (e) {
+      return;
+    }
+    app.session = data;
+    if (data && data.stale) {
+      if (app.banner !== "noToken" && app.banner !== "badToken" && app.banner !== "serverGone") {
+        setBanner("serverStale");
+      }
+    } else if (app.banner === "serverStale") {
+      setBanner(null);
+    }
   }
 
   async function loadRuns() {
@@ -624,7 +686,10 @@
     box.textContent = all ? t("costAllRuns", all) : "";
     renderGroupsProblem();
     document.getElementById("open-settings").classList.toggle("selected", app.view === "settings");
-    if (app.view === "run" && app.run) renderRunTitle(app.run);
+    if (app.view === "run" && app.run) {
+      renderRunTitle(app.run);
+      updateTabBadges(app.run);
+    }
     updateTitle();
   }
 
@@ -1049,6 +1114,7 @@
   }
 
   function renderView() {
+    view().classList.toggle("is-run", !app.stopped && app.view === "run" && !!app.run);
     if (app.stopped) renderStopped();
     else if (app.view === "new") renderNew();
     else if (app.view === "run" && app.run) renderRunView(app.run);
@@ -1088,7 +1154,8 @@
     }
     box.append(el("p", { text: t("dispatcherIs", s.dispatcher || t("dispatcherNone")) }));
     const rows = s.members.map((m) => el("tr", null,
-      el("td", { text: m.id }), el("td", { text: valueText("level", m.ceiling) }),
+      el("td", { text: (typeof m.name === "string" && m.name.trim()) ? m.name.trim() : m.id }),
+      el("td", { text: valueText("level", m.ceiling) }),
       el("td", { text: m.model || t("toolDefault") }),
       el("td", { text: m.effort ? valueText("effort", m.effort) : t("toolDefault") })));
     box.append(el("table", { class: "grid" },
@@ -1153,8 +1220,9 @@
         ? el("tr", { class: "bad" }, el("td", { text: m.member }),
           el("td", { colspan: "5", text: t("noAdapter", m.adapter) }))
         : el("tr", { class: m.usable ? "" : "bad" }, el("td", { text: m.member }),
-          el("td", { text: yn(m.installed) }), el("td", { text: yn(m.signed_in) }),
-          el("td", { text: m.version || "?" }),
+          el("td", { text: m.kind === "api" ? "—" : yn(m.installed) }),
+          el("td", { text: yn(m.signed_in) }),
+          el("td", { text: m.version || (m.kind === "api" ? "—" : "?") }),
           el("td", { text: m.levels.map((lv) => valueText("level", lv)).join(", ") || t("none") }),
           el("td", { text: m.detail || "" })), loginRow(m, box)])))];
     if (at) parts.push(el("p", { class: "muted small", text: t(c.cached ? "checkedAtCached" : "checkedAt", at) }));
@@ -1258,7 +1326,8 @@
     app.view = "new";
     app.formError = null;
     if (project !== undefined) {
-      app.form = { project, request: "", dispatcher: "", level: "" };
+      app.form = { project, request: "", dispatcher: "", level: "", role: "",
+        review: false, reviewer: "" };
     } else if (!app.form.project) {
       app.form.project = localStorage.getItem(PROJECT_KEY) || "";
     }
@@ -1270,6 +1339,30 @@
     const project = el("input", { type: "text", id: "f-project", value: app.form.project,
       spellcheck: "false", autocomplete: "off" });
     const dispatcher = el("select", { id: "f-dispatcher" });
+    const reviewCheck = el("input", { type: "checkbox", id: "f-review",
+      checked: !!app.form.review });
+    const reviewer = el("select", { id: "f-reviewer", "aria-label": t("reviewerLabel") });
+    const reviewerBox = el("label", { class: "small", hidden: !app.form.review },
+      t("reviewerLabel"), " ", reviewer);
+    const reviewHint = el("span", { class: "muted small", text: t("reviewHint") });
+    const reviewRow = el("div", { class: "composer-row" },
+      el("label", { class: "check", for: "f-review" }, reviewCheck, " ", t("reviewLabel")),
+      reviewerBox, reviewHint);
+    const syncReview = () => {
+      const s = app.settings && app.settings.ok ? app.settings : {};
+      const hasRole = !!s.has_review_role;
+      reviewCheck.disabled = !hasRole && s.ok === true;
+      if (!hasRole && s.ok === true) {
+        reviewCheck.checked = false;
+        reviewHint.textContent = t("reviewNoRoleHint");
+      } else {
+        reviewHint.textContent = t("reviewHint");
+      }
+      app.form.review = reviewCheck.checked;
+      reviewerBox.hidden = !reviewCheck.checked;
+    };
+    reviewCheck.addEventListener("change", syncReview);
+    reviewer.addEventListener("change", () => { app.form.reviewer = reviewer.value; });
     // The first message: the same box as during a run (DESIGN section 19).
     const settingsInfo = () => {
       const s = app.settings && app.settings.ok ? app.settings : { members: [] };
@@ -1278,7 +1371,8 @@
         if (Array.isArray(m.levels)) levels[m.id] = m.levels;
       }
       return { ids: s.members.map((m) => m.id), dispatcher: dispatcher.value || s.dispatcher,
-        ceilings: Object.fromEntries(s.members.map((m) => [m.id, m.ceiling])), levels };
+        ceilings: Object.fromEntries(s.members.map((m) => [m.id, m.ceiling])), levels,
+        checkRoles: s.check_roles || [] };
     };
     const mb = messageBox({ id: "f-request", rows: 8, value: app.form.request, start: true,
       info: settingsInfo, onSend: () => go.click(), onInput: (v) => { app.form.request = v; } });
@@ -1296,12 +1390,14 @@
       }
       const fields = mb.fields();
       app.form = { project: project.value, request: request.value, dispatcher: dispatcher.value,
-        level: fields.level || "", fields };
+        level: fields.level || "", role: fields.role || "",
+        review: reviewCheck.checked, reviewer: reviewer.value, fields };
       go.disabled = true;
       go.textContent = t("starting");
       errorBox.hidden = true;
       const body = Object.assign({ project: app.form.project, request: app.form.request }, fields);
       if (app.form.dispatcher) body.dispatcher = app.form.dispatcher;
+      if (app.form.review) body.review = app.form.reviewer || true;
       const again = (text) => {
         app.formError = text;
         errorBox.textContent = text;
@@ -1322,6 +1418,8 @@
       }
       localStorage.setItem(PROJECT_KEY, app.form.project);
       app.form.request = "";
+      app.form.review = false;
+      app.form.reviewer = "";
       app.formError = null;
       openRun(res.run_id);
       loadRuns();
@@ -1330,7 +1428,8 @@
       el("label", { for: "f-project", text: t("projectLabel") }), project,
       el("p", { class: "muted small", text: t("projectHint") }),
       el("label", { for: "f-request", text: t("requestLabel") }), mb.modes, mb.modeBox, request,
-      el("div", { class: "composer-row" }, mb.hint, mb.levelBox),
+      el("div", { class: "composer-row" }, mb.hint, mb.levelBox, mb.roleBox),
+      reviewRow,
       el("label", { for: "f-dispatcher", text: t("dispatcherLabel") }), dispatcher,
       errorBox,
       el("div", { class: "actions" }, go, button(t("cancel"), "", () => renderHome())));
@@ -1348,12 +1447,18 @@
     const s = app.settings;
     dispatcher.append(el("option", { value: "", text: s.ok && s.dispatcher
       ? t("dispatcherDefault", s.dispatcher) : t("dispatcherDefaultNone") }));
+    reviewer.append(el("option", { value: "", text: t("reviewerAny") }));
     for (const m of (s.ok ? s.members : [])) {
       dispatcher.append(el("option", { value: m.id, text: m.id }));
+      reviewer.append(el("option", { value: m.id, text: m.name && m.name !== m.id
+        ? m.name + " (" + m.id + ")" : m.id }));
     }
     dispatcher.value = app.form.dispatcher || "";
+    reviewer.value = app.form.reviewer || "";
+    syncReview();
     mb.refresh();
     if (app.form.level && !mb.levelBox.hidden) mb.level.value = app.form.level;
+    if (app.form.role && !mb.roleBox.hidden) mb.role.value = app.form.role;
   }
 
   // Starting a run (0.1.0): POST /api/runs at once, with the
@@ -1395,7 +1500,8 @@
       draft: "", sending: false, // the message box
       tab: ["timeline", "changes", "cost", "kept"].includes(tab) ? tab : "timeline",
       history: true, newBelow: 0, changesKey: null, changes: null, ui: newChangesUi(),
-      costTimer: null, costSeq: null, keptKey: null, keptOpen: new Map(),
+      costTimer: null, costSeq: null, keptKey: null, keptOpen: new Map(), keptTotal: null,
+      lastDispatch: null,
       // The timeline follows new content while the reader is at the bottom.
       follow: false, prevY: window.scrollY, markerSeq: null, markerDone: true, cardShownAt: 0 };
     renderView();
@@ -1414,20 +1520,28 @@
   }
 
   function renderRunView(run) {
+    const pendingBarText = el("span", { class: "pending-bar-text" });
+    const pendingBarBtn = button(t("pendingBarJump"), "", () => jumpToPending(run));
     const dom = {
-      title: el("h2"), status: el("span", { class: "chip" }), meta: el("div", { class: "muted small" }),
+      title: el("h2"), status: el("span", { class: "chip" }), meta: el("div", { class: "muted small run-meta" }),
+      members: el("span", { class: "b-members" }),
       runId: el("span", { class: "muted small", hidden: true }),
       request: el("div", { class: "muted small run-request-line", hidden: true }),
       driver: el("div", { class: "driver" }),
       resume: button(t("resume"), "primary", () => act(run, "resume")),
       stop: button(t("stop"), "danger", () => stopRun(run)),
       error: el("div", { class: "error", hidden: true }),
-      pending: el("section", { class: "pending", hidden: true, tabindex: "-1",
+      pendingBar: el("div", { class: "pending-bar", role: "status", hidden: true },
+        el("span", { class: "pending-bar-dot", "aria-hidden": "true" }), pendingBarText, pendingBarBtn),
+      pendingBarText,
+      pendingBarBtn,
+      pending: el("section", { class: "pending ask", hidden: true, tabindex: "-1",
         "aria-labelledby": "pending-title" }),
       final: el("section", { class: "final", hidden: true }),
-      plan: el("section", { class: "plan", hidden: true }),
+      plan: el("details", { class: "plan b-pin", hidden: true }),
       tabs: el("div", { class: "tabs", role: "tablist" }),
-      timeline: el("div", { class: "timeline" }),
+      tabBtns: {},
+      timeline: el("div", { class: "timeline b-stream" }),
       changes: el("section", { class: "changes-view", role: "tabpanel" }),
       cost: el("section", { class: "cost-view", role: "tabpanel" }),
       kept: el("section", { class: "kept-view", role: "tabpanel" }),
@@ -1437,7 +1551,7 @@
     // Clicking "jump to latest" leaves keyboard focus where it was.
     dom.jump.addEventListener("mousedown", (e) => e.preventDefault());
     guardCard(run, dom.pending);
-    dom.timelinePane = el("section", { class: "timeline-view", role: "tabpanel" }, dom.timeline);
+    dom.timelinePane = el("section", { class: "timeline-view", role: "tabpanel" }, dom.timeline, dom.pending);
     dom.resume.hidden = true;
     dom.stop.hidden = true;
     dom.jump.hidden = true;
@@ -1446,6 +1560,7 @@
     run.dom = dom;
     run.cards = new Map();
     run.lastGuard = null;
+    run.lastDispatch = null;
     run.pendingKey = null;
     run.changesKey = null;
     run.keptKey = null;
@@ -1454,12 +1569,18 @@
       const b = el("button", { type: "button", role: "tab", class: "tab", "data-tab": name, text: t(key) });
       b.addEventListener("click", () => showTab(run, name));
       dom.tabs.append(b);
+      dom.tabBtns[name] = b;
     }
-    view().replaceChildren(
-      el("div", { class: "run-head" }, dom.title, dom.status, dom.runId, dom.rename),
-      dom.request, dom.meta, el("div", { class: "run-actions" }, dom.driver, dom.resume, dom.stop),
-      dom.error, dom.pending, dom.final, dom.plan,
-      dom.tabs, dom.timelinePane, dom.changes, dom.cost, dom.kept, dom.composer.box, dom.jump);
+    const headBar = el("div", { class: "run-head-bar" },
+      el("div", { class: "run-head-inner" },
+        el("div", { class: "run-head" }, dom.title, dom.status, dom.members, dom.runId, dom.rename),
+        dom.request, dom.meta, el("div", { class: "run-actions" }, dom.driver, dom.resume, dom.stop),
+        dom.tabs, dom.pendingBar));
+    const content = el("div", { class: "run-content" },
+      dom.error, dom.final, dom.plan,
+      dom.timelinePane, dom.changes, dom.cost, dom.kept, dom.composer.box, dom.jump);
+    view().classList.add("is-run");
+    view().replaceChildren(headBar, content);
     renderRunTitle(run);
     for (const item of run.items) {
       const before = dom.timeline.childElementCount;
@@ -1470,6 +1591,38 @@
     }
     showTab(run, run.tab);
     if (run.state) applyState(run, run.state);
+  }
+
+  function jumpToPending(run) {
+    if (!run.dom || run.dom.pending.hidden) return;
+    if (run.tab !== "timeline") showTab(run, "timeline");
+    run.follow = false;
+    run.dom.pending.scrollIntoView({ block: "start" });
+    run.prevY = window.scrollY;
+    run.dom.pending.focus({ preventScroll: true });
+    updateJump(run);
+  }
+
+  function renderRunMembers(run) {
+    const dom = run.dom;
+    const st = run.state;
+    if (!dom || !dom.members || !st) return;
+    const ids = Array.isArray(st.members) ? st.members : [];
+    dom.members.replaceChildren(...ids.map((id) => avatar(id, id === st.dispatcher, true)));
+  }
+
+  function updateTabBadges(run) {
+    const dom = run.dom;
+    const st = run.state;
+    if (!dom || !dom.tabBtns || !st) return;
+    const steps = Array.isArray(st.steps) ? st.steps.length : 0;
+    dom.tabBtns.changes.textContent = steps ? t("tabChangesCount", steps) : t("tabChanges");
+    const row = app.runs.find((r) => r.run_id === run.id);
+    const cost = row && row.cost ? runCost(row.cost) : "";
+    dom.tabBtns.cost.textContent = cost ? t("tabCostAmount", cost) : t("tabCost");
+    const keptN = typeof run.keptTotal === "number" ? run.keptTotal
+      : (typeof st.kept === "number" && st.kept > 0 ? st.kept : 0);
+    dom.tabBtns.kept.textContent = keptN ? t("tabKeptCount", keptN) : t("tabKept");
   }
 
   // -- following the end of the timeline --------------------------------------
@@ -1786,9 +1939,21 @@
   }
 
   function entry(kind, ts, metaParts, body) {
-    return el("div", { class: "entry entry-" + kind },
-      el("div", { class: "meta" }, who(kind), metaParts, timeOf(ts)),
-      body ? el("div", { class: "body" }, body) : null);
+    return sysNotice(kind, ts, metaParts, body);
+  }
+
+  function sysNotice(kind, ts, metaParts, body) {
+    const cls = kind === "guard" ? "sys sys-guard" : kind === "end" ? "sys sys-end" : "sys";
+    const head = el("div", { class: "sys-head" }, who(kind === "end" ? "engine" : kind), metaParts, timeOf(ts));
+    return el("div", { class: cls }, head, body ? el("div", { class: "sys-body" }, body) : null);
+  }
+
+  function chatMsg(dir, cls, avatarNode, topParts, bodyNode, footNode) {
+    const col = el("div", { class: "msg-col" },
+      el("div", { class: "msg-top" }, topParts),
+      bodyNode ? el("div", { class: "bubble " + cls }, bodyNode) : null,
+      footNode || null);
+    return el("div", { class: "msg msg-" + dir }, avatarNode, col);
   }
 
   function modelText(v) {
@@ -1797,16 +1962,22 @@
     return t("modelNotRecorded");
   }
 
+  function modelMetaTag(v) {
+    if (v.model_reported === true && v.reported_model && L.modelDiffers(v.model, v.reported_model)) {
+      return tag(t("modelMismatch", v.reported_model, v.model), "warn");
+    }
+    return tag(modelText(v));
+  }
+
   function endTags(v) {
     const out = [tag(v.status === "ok" ? t("ok") : t("failed").replace(/[:：]\s*$/, ""),
       v.status === "ok" ? "ok" : "bad")];
     if (v.seconds !== null && v.seconds !== undefined) out.push(tag(t("duration", seconds(v.seconds))));
-    out.push(tag(modelText(v)));
+    out.push(modelMetaTag(v));
     // A member billed by subscription: only its tool's estimate, not counted.
     if (v.cost_usd !== null && v.cost_usd !== undefined) {
       out.push(tag(v.cost_counted === false ? t("costEstimateShort", usd(v.cost_usd)) : t("cost", num(v.cost_usd))));
     }
-    if (v.input_tokens || v.output_tokens) out.push(tag(t("tokens", v.input_tokens, v.output_tokens)));
     return out;
   }
 
@@ -1816,36 +1987,58 @@
     const tl = run.dom.timeline;
     const card = run.cards.get(v.assignment);
     switch (v.kind) {
-      case "request":
+      case "request": {
+        run.lastDispatch = null;
+        const revTag = v.review ? tag(typeof v.review === "string"
+          ? t("reviewRequiredBy", v.review) : t("reviewRequired"), "by-you") : null;
         if (v.mode && v.mode !== "normal") {
-          tl.append(entry("user", item.ts, [el("strong", { text: t("requestMode", modeWord(v.mode)) }),
-            el("span", { class: "tags" }, tag(v.message, "aid"))],
-          el("div", null, el("div", { class: "muted small", text: modeSummary(v) }), longText(v.text))));
+          tl.append(chatMsg("out", "bubble-out", userAvatar(),
+            [el("strong", { text: t("requestMode", modeWord(v.mode)) }),
+              el("span", { class: "tags" }, revTag, tag(v.message, "aid")), timeOf(item.ts)],
+            el("div", null, el("div", { class: "muted small", text: modeSummary(v) }), longText(v.text)), null));
           break;
         }
-        tl.append(entry("user", item.ts, [el("strong", { text: v.to ? t("requestDirect", v.to) : t("request") }),
-          v.to ? el("span", { class: "tags" }, tag(t("level", valueText("level", v.level)), "level-" + v.level), tag(v.message, "aid")) : null],
-        longText(v.text)));
+        const tags = v.to || revTag ? el("span", { class: "tags" },
+          v.to && v.role ? tag(t("role", valueText("role", v.role))) : null,
+          v.to ? tag(t("level", valueText("level", v.level)), "level-" + v.level) : null,
+          revTag,
+          v.to ? tag(v.message, "aid") : null) : null;
+        tl.append(chatMsg("out", "bubble-out", userAvatar(),
+          [el("strong", { text: v.to ? t("requestDirect", v.to) : t("request") }), tags, timeOf(item.ts)],
+          longText(v.text), null));
         break;
+      }
       case "message":
+        run.lastDispatch = null;
         if (v.mode && v.mode !== "normal") {
-          tl.append(entry("user", item.ts, [el("strong", { text: t("messageMode", modeWord(v.mode)) }),
-            tag(v.message, "aid")],
-          el("div", null, el("div", { class: "muted small", text: modeSummary(v) }), longText(v.text))));
+          tl.append(chatMsg("out", "bubble-out", userAvatar(),
+            [el("strong", { text: t("messageMode", modeWord(v.mode)) }),
+              tag(v.message, "aid"), timeOf(item.ts)],
+            el("div", null, el("div", { class: "muted small", text: modeSummary(v) }), longText(v.text)), null));
           break;
         }
-        tl.append(entry("user", item.ts, [el("strong", { text: v.to ? t("messageDirect", v.to) : t("messagePlain") }),
-          el("span", { class: "tags" }, v.to ? tag(t("level", valueText("level", v.level)), "level-" + v.level) : null),
-          tag(v.message, "aid")], longText(v.text)));
+        tl.append(chatMsg("out", "bubble-out", userAvatar(),
+          [el("strong", { text: v.to ? t("messageDirect", v.to) : t("messagePlain") }),
+            el("span", { class: "tags" },
+              v.to && v.role ? tag(t("role", valueText("role", v.role))) : null,
+              v.to ? tag(t("level", valueText("level", v.level)), "level-" + v.level) : null),
+            tag(v.message, "aid"), timeOf(item.ts)],
+          longText(v.text), null));
         break;
       case "mode":
-        tl.append(modeEntry(item, v));
+        if (v.event === "verdict" || v.event === "split_plan") {
+          run.lastDispatch = null;
+          const m = modeEntry(item, v);
+          tl.append(m);
+        } else {
+          tl.append(modeEntry(item, v));
+        }
         break;
       case "config": {
         const own = v.dispatcher_model || v.dispatcher_effort
           ? " (" + t("dispatcherOwn", v.dispatcher_model || t("toolDefault"),
             v.dispatcher_effort ? valueText("effort", v.dispatcher_effort) : t("toolDefault")) + ")" : "";
-        tl.append(entry("engine", item.ts, [],
+        tl.append(sysNotice("engine", item.ts, [],
           el("span", { text: t("teamLine", v.members.join(", "), v.dispatcher, v.workdir) + own })));
         break;
       }
@@ -1857,39 +2050,64 @@
               t("keptFrom", k.run_id, k.step, k.member), k.cut ? " " + t("keptCut", k.chars) : "")))));
         }
         if (v.kept_left_out) body.append(el("div", { class: "muted small", text: t("recordKeptLeftOut", v.kept_left_out) }));
-        tl.append(entry("engine", item.ts, [], body));
+        tl.append(sysNotice("engine", item.ts, [], body));
         break;
       }
       case "dispatch_start": {
         const status = el("span", { class: "elapsed", "data-since": item.ts });
         const label = el("strong", { text: t("thinking", v.member) });
-        const tags = el("span", { class: "tags" }, v.step ? stepTag(v) : null,
-          tag(t("modelAsked", v.model || t("toolDefault"))), status, tag(t("notRunning"), "stalled"));
-        const body = el("div");
-        tl.append(entry("dispatcher", item.ts, [label, tags, tag(v.assignment, "aid")], body));
-        run.cards.set(v.assignment, { label, tags, status, body, steps: null });
+        const stepBadge = v.step ? stepTag(v) : null;
+        const metaRow = el("span", { class: "tags" },
+          stepBadge, tag(t("dispatcherBadge")),
+          status, tag(t("notRunning"), "stalled"));
+        const detailsBody = el("div", { class: "meta-details-body" },
+          tag(v.assignment, "aid"),
+          tag(t("modelAsked", v.model || t("toolDefault"))));
+        const details = el("details", { class: "meta-details" },
+          el("summary", { text: t("detailsToggle") }), detailsBody);
+        const foot = el("div", { class: "msg-foot" }, metaRow, details);
+        const decisionArea = el("div", { class: "decision-area" });
+        const body = el("div", null, decisionArea);
+        const node = chatMsg("in", "bubble-disp", avatar(v.member, true, false),
+          [label, stepBadge ? null : tag(t("dispatcherBadge")), timeOf(item.ts)], body, foot);
+        tl.append(node);
+        const rec = { label, tags: metaRow, status, body, decisionArea, detailsBody, steps: null,
+          assignment: v.assignment, member: v.member, hasDecision: false };
+        run.cards.set(v.assignment, rec);
+        run.lastDispatch = rec;
         break;
       }
       case "work_start": {
+        run.lastDispatch = null;
         const status = el("span", { class: "elapsed", "data-since": item.ts });
+        const levelTag = tag(t("level", valueText("level", v.level)), "level-" + v.level);
         const tags = el("span", { class: "tags" },
-          v.step ? stepTag(v) : v.message ? tag(t("assignedByYou", v.message), "by-you") : null,
-          partTag(v.part), v.role ? tag(t("role", valueText("role", v.role))) : null,
-          tag(t("level", valueText("level", v.level)), "level-" + v.level),
-          tag(t("modelAsked", v.model || t("toolDefault"))), v.effort ? tag(t("effort", valueText("effort", v.effort))) : null,
-          tag(t("working"), "running"), status, tag(t("notRunning"), "stalled"));
+          levelTag, tag(t("working"), "running"), status, tag(t("notRunning"), "stalled"));
+        const detailsBody = el("div", { class: "meta-details-body" },
+          tag(v.assignment, "aid"),
+          tag(t("modelAsked", v.model || t("toolDefault"))),
+          v.effort ? tag(t("effort", valueText("effort", v.effort))) : null);
+        const details = el("details", { class: "meta-details" },
+          el("summary", { text: t("detailsToggle") }), detailsBody);
+        const foot = el("div", { class: "msg-foot" }, tags, details);
         const steps = el("ol", { class: "steps" });
         const stepsBox = el("details", { class: "progress", hidden: true }, el("summary"), steps);
         const last = el("div", { class: "muted small last-step" });
+        const briefNode = v.brief && !v.message
+          ? el("details", { class: "brief-box" },
+            el("summary", { text: t("briefFrom") }), pre(v.brief, "small")) : null;
         const body = el("div", null,
-          v.brief && !v.message ? el("div", { class: "labelled" }, el("div", { class: "label", text: t("briefFrom") }),
-            longText(v.brief)) : null,
+          briefNode,
           v.attach && v.attach.length ? el("div", { class: "muted small", text: t("attached", v.attach.join(", ")) }) : null,
           v.covers && v.covers.length ? el("div", { class: "small", text: t("coversSteps", v.covers.join(t("listSep"))) }) : null,
           last, stepsBox);
-        tl.append(entry("member", item.ts, [el("strong", { text: v.member }), tags,
-          tag(v.assignment, "aid")], body));
-        run.cards.set(v.assignment, { tags, status, body, steps, stepsBox, last });
+        tl.append(chatMsg("in", "bubble-member", avatar(v.member, false, false),
+          [el("strong", { text: memberName(v.member) }),
+            v.step ? stepTag(v) : v.message ? tag(t("assignedByYou", v.message), "by-you") : null,
+            partTag(v.part), !v.step && v.role ? tag(t("role", valueText("role", v.role))) : null,
+            timeOf(item.ts)],
+          body, foot));
+        run.cards.set(v.assignment, { tags, status, body, steps, stepsBox, last, detailsBody, levelTag });
         break;
       }
       case "step":
@@ -1910,10 +2128,18 @@
       case "dispatch_end":
         if (card) {
           card.status.remove();
-          card.label.textContent = t("decided", v.member);
+          card.label.textContent = t("decided", memberName(v.member));
           card.tags.replaceChildren(...(v.step ? [stepTag(v)] : []), ...endTags(v));
           if (v.error) card.body.append(el("div", { class: "error" }, t("failed"), v.error, categoryNote(v.error_category)));
-          if (v.final) {
+          if (card.detailsBody) {
+            if (v.input_tokens || v.output_tokens) {
+              card.detailsBody.append(tag(t("tokens", v.input_tokens, v.output_tokens)));
+            }
+            if (v.final) {
+              card.detailsBody.append(el("details", { class: "long" }, el("summary", { text: t("fullReply") }),
+                pre(v.final)));
+            }
+          } else if (v.final) {
             card.body.append(el("details", { class: "long" }, el("summary", { text: t("fullReply") }),
               pre(v.final)));
           }
@@ -1924,6 +2150,9 @@
           card.status.remove();
           card.tags.querySelectorAll(".running, .stalled").forEach((node) => node.remove());
           card.tags.append(...endTags(v));
+          if (card.detailsBody && (v.input_tokens || v.output_tokens)) {
+            card.detailsBody.append(tag(t("tokens", v.input_tokens, v.output_tokens)));
+          }
           if (card.last) card.last.textContent = "";
           if (v.error) card.body.append(el("div", { class: "error" }, t("failed"), v.error, categoryNote(v.error_category)));
           if (v.final) {
@@ -1934,42 +2163,59 @@
         }
         break;
       case "kept":
-        tl.append(entry("dispatcher", item.ts, [el("strong", { text: t("keptLine", v.name) }),
+        tl.append(sysNotice("dispatcher", item.ts, [el("strong", { text: t("keptLine", v.name) }),
           tag(v.assignment, "aid")], el("div", { class: "muted small", text: t("keptLineBody", v.assignment, v.member, v.name) })));
         break;
       case "decision": {
         const dec = v.decision || {};
-        const body = el("div");
-        if (dec.say) body.append(pre(dec.say, "say"));
+        const decBody = el("div", { class: "decision-block" });
         let head;
         if (v.action === "assign") {
-          head = [el("strong", { text: t("assigns", dec.to) }), el("span", { class: "tags" },
-            partTag(dec.part), dec.role ? tag(t("role", valueText("role", dec.role))) : null,
-            tag(t("level", valueText("level", dec.level)), "level-" + dec.level),
-            dec.model ? tag(t("modelAsked", dec.model)) : null, dec.effort ? tag(t("effort", valueText("effort", dec.effort))) : null)];
-          if (dec.brief) body.append(el("div", { class: "labelled" }, el("div", { class: "label", text: t("briefFrom") }),
-            longText(dec.brief)));
-          if (dec.attach && dec.attach.length) body.append(el("div", { class: "muted small", text: t("attached", dec.attach.join(", ")) }));
-          if (dec.covers && dec.covers.length) body.append(el("div", { class: "small", text: t("coversSteps", dec.covers.join(t("listSep"))) }));
+          head = el("div", { class: "decision-head" },
+            el("strong", { text: t("assigns", dec.to) }),
+            tag("@" + dec.to, "mention"),
+            el("span", { class: "tags" },
+              partTag(dec.part), dec.role ? tag(t("role", valueText("role", dec.role))) : null,
+              tag(t("level", valueText("level", dec.level)), "level-" + dec.level),
+              dec.model ? tag(t("modelAsked", dec.model)) : null, dec.effort ? tag(t("effort", valueText("effort", dec.effort))) : null));
+          decBody.append(head);
+          if (dec.say) decBody.append(pre(dec.say, "say"));
+          if (dec.brief) {
+            decBody.append(el("details", { class: "brief-box" },
+              el("summary", { text: t("briefFrom") }), pre(dec.brief, "small")));
+          }
+          if (dec.attach && dec.attach.length) decBody.append(el("div", { class: "muted small", text: t("attached", dec.attach.join(", ")) }));
+          if (dec.covers && dec.covers.length) decBody.append(el("div", { class: "small", text: t("coversSteps", dec.covers.join(t("listSep"))) }));
         } else if (v.action === "ask_user") {
-          head = [el("strong", { text: t("asks", (v.questions || []).length) })];
-          body.append(el("ol", { class: "questions" }, (v.questions || []).map((q) => el("li", null,
+          head = el("div", { class: "decision-head" }, el("strong", { text: t("asks", (v.questions || []).length) }));
+          decBody.append(head);
+          if (dec.say) decBody.append(pre(dec.say, "say"));
+          decBody.append(el("ol", { class: "questions" }, (v.questions || []).map((q) => el("li", null,
             el("span", { class: "qid", text: q.id }), " ", q.question,
             q.options.length ? el("div", { class: "muted small", text: q.options.join(" / ") }) : null,
             q.why ? el("div", { class: "muted small" }, t("whyAsked"), q.why) : null))));
         } else {
-          head = [el("strong", { text: t("wantsFinish") })];
+          head = el("div", { class: "decision-head" }, el("strong", { text: t("wantsFinish") }));
+          decBody.append(head);
+          if (dec.say) decBody.append(pre(dec.say, "say"));
         }
         if (dec.keep && dec.keep.length) {
-          body.append(el("div", { class: "small", text: t("decisionKeeps", dec.keep.map((k) =>
+          decBody.append(el("div", { class: "small", text: t("decisionKeeps", dec.keep.map((k) =>
             t("keepItem", k.step, k.name)).join(t("listSep"))) }));
         }
-        tl.append(entry("dispatcher", item.ts, head, body));
+        if (L.canMergeDecision(run.lastDispatch, v)) {
+          run.lastDispatch.hasDecision = true;
+          run.lastDispatch.decisionArea.append(decBody);
+        } else {
+          tl.append(chatMsg("in", "bubble-disp", avatar(run.state ? run.state.dispatcher || "" : "", true, false),
+            [el("strong", { text: t("dispatcherBadge") }), timeOf(item.ts)], decBody, null));
+        }
         break;
       }
       case "guard": {
+        run.lastDispatch = null;
         const why = explained(L.guardExplain(v), v.text);
-        tl.append(entry("guard", item.ts, [tag(v.rule, "rule"),
+        tl.append(sysNotice("guard", item.ts, [tag(v.rule, "rule"),
           tag(has("guardOutcome_" + v.outcome) ? t("guardOutcome_" + v.outcome) : v.outcome, "outcome-" + v.outcome),
           v.message ? tag(t(v.outcome === "reject" ? "guardRefusedMessage" : "guardAboutMessage", v.message), "by-you") : null,
           v.step ? tag(t("stepOf_" + v.step)) : null],
@@ -1979,6 +2225,7 @@
         break;
       }
       case "paused": {
+        run.lastDispatch = null;
         const g = run.lastGuard && run.lastGuard.seq === item.seq - 1 ? run.lastGuard : null;
         const both = g ? L.guardPauseFields(g.v, v) : null;
         if (both) {
@@ -1987,15 +2234,19 @@
           g.why.replaceWith(why);
           g.why = why;
         }
-        tl.append(entry(kindOf(v.who), item.ts, [el("strong", { text: t("pausedLine") }), tag(v.pause, "aid")],
+        tl.append(sysNotice(kindOf(v.who) === "guard" ? "guard" : "engine", item.ts,
+          [el("strong", { text: t("pausedLine") }), tag(v.pause, "aid")],
           explained(L.pauseExplain(both || Object.assign({}, v, { kind: v.pause_kind })), v.text)));
         break;
       }
       case "answer":
-        tl.append(entry("user", item.ts, [el("strong", { text: t("answerTo", v.question_id) })],
-          el("div", null, v.question ? el("div", { class: "muted small", text: v.question }) : null, pre(v.text))));
+        run.lastDispatch = null;
+        tl.append(chatMsg("out", "bubble-out", userAvatar(),
+          [el("strong", { text: t("answerTo", v.question_id) }), timeOf(item.ts)],
+          el("div", null, v.question ? el("div", { class: "muted small", text: v.question }) : null, pre(v.text)), null));
         break;
       case "reply": {
+        run.lastDispatch = null;
         const label = (has("choice_" + v.choice) ? t("choice_" + v.choice) : v.choice) +
           (v.value !== null && v.value !== undefined ? " " + num(v.value) : "") +
           (v.pick ? " " + v.pick : "");
@@ -2005,22 +2256,28 @@
         const removed = (v.removed || []).length ? el("div", { class: "small removed-parts" },
           el("div", { class: "muted", text: t("splitRemovedLine") }),
           el("ul", null, v.removed.map((x) => el("li", null, "@" + x.member + ": ", x.text)))) : null;
-        tl.append(entry("user", item.ts, [el("strong", { text: t("youChose", label) })],
-          v.text || parts || removed ? el("div", null, parts, removed, v.text ? pre(v.text) : null) : null));
+        tl.append(chatMsg("out", "bubble-out", userAvatar(),
+          [el("strong", { text: t("youChose", label) }), timeOf(item.ts)],
+          v.text || parts || removed ? el("div", null, parts, removed, v.text ? pre(v.text) : null) : null, null));
         break;
       }
       case "resumed":
-        tl.append(entry("user", item.ts, [el("strong", { text: t("resumedLine") })], null));
+        run.lastDispatch = null;
+        tl.append(sysNotice("engine", item.ts, [el("strong", { text: t("resumedLine") })], null));
         break;
       case "end": {
+        run.lastDispatch = null;
         const facts = checkFacts(v.checks);
-        tl.append(entry(kindOf(v.who), item.ts,
+        tl.append(sysNotice("end", item.ts,
           [el("strong", { text: v.status === "finished" ? t("endFinished") : t("endStopped") })],
           v.text || facts ? el("div", null, v.text ? longText(v.text) : null, facts) : null));
         break;
       }
+      case "note":
+        tl.append(sysNotice(kindOf(v.who), item.ts, [], explained(L.noteExplain(v), v.text, "small")));
+        break;
       default:
-        tl.append(entry(kindOf(v.who), item.ts, [], pre(v.text, "small")));
+        tl.append(sysNotice(kindOf(v.who), item.ts, [], pre(v.text, "small")));
     }
   }
 
@@ -2048,7 +2305,8 @@
         t("factMember", f.name, f.member)]
         .concat(f.covers && f.covers.length ? [t("factCovers", f.covers.join(t("listSep")))]
           : f.checked_nothing ? [t("factNothing")] : [])
-        .concat([f.status === "ok" ? t("factOk") : t("factFailed", f.error || "?")]).join(" · ") }))));
+        .concat([f.status === "ok" ? t("factOk") : t("factFailed", f.error || "?")])
+        .concat(f.no_tool_activity ? [t("factNoToolActivity")] : []).join(" · ") }))));
   }
 
   function kindOf(w) {
@@ -2122,7 +2380,15 @@
       head[0].textContent = t("modeEnded_" + v.outcome, t("mode_" + (v.mode || "normal")), v.message);
       body = el("div", null, v.pick ? el("div", { text: t("modeKept", v.pick) }) : null, v.text ? pre(v.text, "small") : null);
     }
-    return entry(kindOf(v.who), item.ts, head, body);
+    if (v.event === "verdict" || v.event === "split_plan") {
+      return chatMsg("in", "bubble-disp", avatar(runStateDispatcher(), true, false),
+        [head[0], tag(v.message, "aid"), timeOf(item.ts)], body, null);
+    }
+    return sysNotice(kindOf(v.who), item.ts, head, body);
+  }
+
+  function runStateDispatcher() {
+    return (app.run && app.run.state && app.run.state.dispatcher) || "";
   }
 
   function applyState(run, st) {
@@ -2138,6 +2404,8 @@
     run.dom.meta.textContent = meta.join(" · ");
     // A step without an end is only "running" while this server works on it.
     run.dom.timeline.classList.toggle("idle", !!st.end || !(st.driver && st.driver.by === "here" && st.driver.busy));
+    renderRunMembers(run);
+    updateTabBadges(run);
     renderDriver(run);
     renderPending(run);
     renderPlan(run);
@@ -2219,6 +2487,10 @@
     if (hadFocus) box.focus({ preventScroll: true });
     box.replaceChildren();
     box.hidden = !p;
+    if (run.dom.pendingBar) {
+      run.dom.pendingBar.hidden = !p;
+      if (p) run.dom.pendingBarText.textContent = t("pendingBarLabel", pauseKind(p));
+    }
     if (!p) return;
     run.cardShownAt = performance.now(); // see guardCard
     // A pause not seen before on this tab: bring it into view, once, and give
@@ -2231,7 +2503,7 @@
       seen.push(seenKey);
       sessionStorage.setItem(SEEN_KEY, JSON.stringify(seen.slice(-200)));
       setTimeout(() => {
-        if (box.hidden || !box.isConnected) return;
+        if (box.hidden || !box.isConnected || run.tab !== "timeline") return;
         run.follow = false;
         box.scrollIntoView({ block: "start" });
         run.prevY = window.scrollY;
@@ -2346,6 +2618,9 @@
       // A run started with "@name": nothing to decide here but stopping;
       // the next message goes in the message box below.
       box.append(el("p", { text: t("pendingWaitMessage") }));
+      if (p.last_interrupted) {
+        box.append(el("p", { class: "warn small", text: t("pendingWaitInterrupted") }));
+      }
     } else {
       box.append(explained(L.pauseExplain(p), p.reason, "reason"));
     }
@@ -2503,7 +2778,12 @@
     box.replaceChildren();
     box.hidden = !st.plan.length || !!st.end;
     if (box.hidden) return;
-    box.append(el("h3", { text: t("plan") }), el("ol", null, st.plan.map((x) => el("li", { text: x }))));
+    const first = L.shortLine(st.plan[0] || "", 80);
+    box.append(
+      el("summary", null,
+        el("span", { text: t("planCount", st.plan.length) }),
+        el("span", { class: "plan-preview", text: first })),
+      el("ol", null, st.plan.map((x) => el("li", { text: x }))));
   }
 
   function renderFinal(run) {
@@ -2537,7 +2817,7 @@
   function messageBox(opts) {
     // opts: {id, rows, value, start, label, info: () => ({ids, dispatcher, ceilings}), onSend, onInput}
     // label names the text box where no visible <label for> points at opts.id.
-    const mb = { mode: "normal", levelFor: null, parsed: { kind: "empty" },
+    const mb = { mode: "normal", levelFor: null, rolesFor: null, parsed: { kind: "empty" },
       ticks: [], raceLevel: null, comparer: "", split: "dispatcher", parts: {}, plan: null };
     mb.modes = el("div", { class: "mode-row", role: "radiogroup", "aria-label": t("modeLabel") });
     mb.modeBox = el("div", { class: "mode-box", hidden: true });
@@ -2547,6 +2827,8 @@
     mb.hint = el("div", { class: "message-hint small muted", "aria-live": "polite" });
     mb.level = el("select", { class: "message-level" });
     mb.levelBox = el("label", { class: "message-level-label small", hidden: true }, t("levelLabel"), " ", mb.level);
+    mb.role = el("select", { class: "message-role" });
+    mb.roleBox = el("label", { class: "message-role-label small", hidden: true }, t("directRoleLabel"), " ", mb.role);
 
     function renderModes() {
       mb.modes.replaceChildren(el("span", { class: "small muted", text: t("modeLabel") }),
@@ -2706,6 +2988,7 @@
         mb.hint.textContent = "";
         mb.levelBox.hidden = true;
         mb.levelFor = null;
+        mb.roleBox.hidden = true;
         mb.planLine.textContent = planText(mb.plan);
         mb.planLine.className = "mode-plan small " + (mb.plan.ok ? "" : "warn");
         return;
@@ -2728,6 +3011,8 @@
       mb.hint.className = "message-hint small " + cls;
       const direct = p.kind === "direct";
       mb.levelBox.hidden = !direct;
+      const checkRoles = info.checkRoles || [];
+      mb.roleBox.hidden = !direct || !checkRoles.length;
       if (!direct) {
         mb.levelFor = null;
       } else {
@@ -2740,15 +3025,27 @@
           mb.level.value = (prev && choices.includes(prev)) ? prev : (L.defaultLevel(choices) || choices[0] || "");
           mb.levelFor = key;
         }
+        const roleKey = checkRoles.map((r) => r.id).join(",");
+        if (mb.rolesFor !== roleKey) {
+          const prevRole = mb.role.value || "";
+          mb.role.replaceChildren(
+            el("option", { value: "", text: t("noRole") }),
+            ...checkRoles.map((r) => el("option", { value: r.id, text: valueText("role", r.id) })));
+          mb.role.value = checkRoles.some((r) => r.id === prevRole) ? prevRole : "";
+          mb.rolesFor = roleKey;
+        }
       }
     };
 
-    // The fields sent with the text: the level of a direct assignment, or
-    // the choices of a debate, race or split.
+    // The fields sent with the text: the level and optional [checks] role of
+    // a direct assignment, or the choices of a debate, race or split.
     mb.fields = () => {
       if (mb.mode !== "normal") return L.modeFields(mb.mode, modeOptions());
       const out = {};
-      if (mb.parsed.kind === "direct" && mb.level.value) out.level = mb.level.value;
+      if (mb.parsed.kind === "direct") {
+        if (mb.level.value) out.level = mb.level.value;
+        if (mb.role.value) out.role = mb.role.value;
+      }
       return out;
     };
 
@@ -2770,6 +3067,7 @@
     // After sending: the text is cleared and the mode goes back to normal.
     mb.reset = () => {
       mb.text.value = "";
+      mb.role.value = "";
       mb.mode = "normal";
       mb.ticks = [];
       mb.parts = {};
@@ -2795,22 +3093,24 @@
   }
 
   function buildComposer(run) {
-    const c = { box: el("section", { class: "composer", "aria-label": t("composerLabel"), hidden: true }) };
+    const c = { box: el("section", { class: "composer b-foot", "aria-label": t("composerLabel"), hidden: true }) };
     c.mb = messageBox({ id: "m-text", rows: 3, value: run.draft || "", label: t("composerTextLabel"),
       info: () => {
         const st = run.state || {};
         return { ids: st.members || [], dispatcher: st.dispatcher, ceilings: st.ceilings || {},
-          levels: st.levels || {} };
+          levels: st.levels || {}, checkRoles: st.check_roles || [] };
       },
       onSend: () => sendMessage(run),
       onInput: (v) => { run.draft = v; } });
+    c.atRow = el("div", { class: "quick-at", "aria-label": t("quickAtLabel"), hidden: true });
+    c.atSig = "";
     c.send = button(t("send"), "primary", () => sendMessage(run));
     c.note = el("p", { class: "muted small composer-note", hidden: true });
     c.sent = el("p", { class: "ok small", hidden: true });
     c.error = el("div", { class: "error", hidden: true, role: "alert" });
     c.queue = el("div", { class: "queue", hidden: true });
-    c.input = el("div", { class: "composer-input" }, c.mb.modes, c.mb.modeBox, c.mb.text,
-      el("div", { class: "composer-row" }, c.mb.hint, c.mb.levelBox, c.send));
+    c.input = el("div", { class: "composer-input" }, c.atRow, c.mb.modes, c.mb.modeBox, c.mb.text,
+      el("div", { class: "composer-row" }, c.mb.hint, c.mb.levelBox, c.mb.roleBox, c.send));
     c.ended = el("div", { class: "composer-ended", hidden: true });
     c.box.append(c.queue, c.note, c.input, c.sent, c.error, c.ended);
     return c;
@@ -2846,7 +3146,32 @@
     const canSend = d.by === "here" && !d.stopping;
     c.mb.text.disabled = !canSend;
     c.mb.level.disabled = !canSend;
+    c.mb.role.disabled = !canSend;
     c.send.disabled = !canSend || !!run.sending;
+    const members = Array.isArray(st.members) ? st.members : [];
+    const atSig = JSON.stringify([members, st.dispatcher, canSend, app.lang]);
+    if (c.atSig !== atSig) {
+      c.atSig = atSig;
+      c.atRow.hidden = !members.length;
+      c.atRow.replaceChildren(...members.map((id) => {
+        const chip = button("@" + id, "at-chip", () => {
+          const cur = c.mb.text.value;
+          const rest = cur.replace(/^\s*@\S+\s*/, "");
+          c.mb.text.value = "@" + id + " " + rest;
+          run.draft = c.mb.text.value;
+          if (c.mb.mode !== "normal") {
+            c.mb.mode = "normal";
+            c.mb.refresh();
+          } else {
+            c.mb.update();
+          }
+          c.mb.text.focus();
+        });
+        chip.disabled = !canSend;
+        chip.title = t("quickAtTitle", id);
+        return chip;
+      }));
+    }
     const note = d.by === "elsewhere" ? t("composerElsewhere", d.pid || "?")
       : d.by === "nobody" ? t("composerNotHere") : d.stopping ? t("composerStopping") : "";
     c.note.textContent = note;
@@ -2857,7 +3182,7 @@
           const m = (st.messages || []).find((x) => x.id === q.id) || {};
           const what = q.mode && q.mode !== "normal"
             ? t("queueMode", t("mode_" + q.mode), (q.members || []).map((x) => "@" + x).join(t("listSep")) || "—")
-            : t("queueItem", q.to, t("level_" + q.level));
+            : t("queueItem", q.to, t("level_" + q.level)) + (q.role ? " · " + t("role", valueText("role", q.role)) : "");
           return el("li", null, tag(q.id, "aid"), " ", what, " · ",
             el("span", { class: "muted", text: queueWaits(q.waits_for || {}) }),
             el("div", { class: "muted small", text: L.shortLine(m.text || "", 120) }));
@@ -3333,6 +3658,8 @@
   }
 
   function renderKept(run, box, data) {
+    run.keptTotal = Array.isArray(data.kept) ? data.kept.length : 0;
+    updateTabBadges(run);
     box.replaceChildren(el("p", { class: "muted small", text: t("keptIntro", data.limit) }));
     if (!data.ok) {
       box.append(el("div", { class: "error", text: t("keptBroken", data.file, data.error) }));
@@ -3454,16 +3781,16 @@
         tot.subscription_usd ? " · " + t("costSubscriptionApart", usd(tot.subscription_usd)) : "",
         " · ", t("tokensTotal", tot.tokens)));
     const th = (keys) => el("thead", null, el("tr", null, keys.map((k) => el("th", { text: t(k) }))));
-    box.append(el("h3", { text: t("costPerMember") }), el("table", { class: "grid cost" },
+    box.append(el("h3", { text: t("costPerMember") }), el("div", { class: "table-scroll" }, el("table", { class: "grid cost" },
       th(["colMember", "colPurpose", "colBilling", "colTurns", "colInput", "colOutput", "colCacheRead",
         "colCacheWrite", "colUsd"]),
       el("tbody", null, c.rows.map((r) => el("tr", null,
         el("td", { text: r.member }), el("td", { text: r.purpose === "dispatch" ? t("purposeDispatch") : t("purposeWork") }),
-        el("td", { text: valueText("billing", r.billing === "subscription" ? "subscription" : "api", true) }),
+        el("td", { text: L.costBillingText(r.billing, t("billingSubscription"), t("billingApi"), app.lang) }),
         el("td", { text: String(r.turns) }), el("td", { text: String(r.input_tokens) }),
         el("td", { text: String(r.output_tokens) }), el("td", { text: tokenCell(r.cache_read_tokens) }),
         el("td", { text: tokenCell(r.cache_write_tokens) }),
-        el("td", { text: r.turns ? usdCell(r) : "—" }))))));
+        el("td", { text: r.turns ? usdCell(r) : "—" })))))));
     if (c.rows.some((r) => r.counted === false)) box.append(el("p", { class: "muted small", text: t("estimateNote") }));
     const unpriced = c.members.filter((m) => m.unknown && !m.price_set).map((m) => m.member);
     if (unpriced.length) box.append(el("p", { class: "muted small", text: t("noPriceNote", unpriced.join(", ")) }));
@@ -3473,13 +3800,13 @@
       el("td", { text: limit === null || limit === undefined ? t("noLimit") : money ? usd(limit) : String(limit) }),
       el("td", { text: [raised ? t("raisedHere") : "", counted === false ? t("limitNotCounted") : ""]
         .filter(Boolean).join("; ") }));
-    const L = c.limits;
+    const lim = c.limits;
     const rows = [
-      limitRow(t("limit_max_steps"), L.max_steps.used, L.max_steps.limit, L.max_steps.raised, false),
-      limitRow(t("limit_max_dispatcher_turns"), L.max_dispatcher_turns.used, L.max_dispatcher_turns.limit,
-        L.max_dispatcher_turns.raised, false),
-      limitRow(t("limit_max_total_usd"), L.max_total_usd.used, L.max_total_usd.limit, L.max_total_usd.raised,
-        true, L.max_total_usd.unknown)];
+      limitRow(t("limit_max_steps"), lim.max_steps.used, lim.max_steps.limit, lim.max_steps.raised, false),
+      limitRow(t("limit_max_dispatcher_turns"), lim.max_dispatcher_turns.used, lim.max_dispatcher_turns.limit,
+        lim.max_dispatcher_turns.raised, false),
+      limitRow(t("limit_max_total_usd"), lim.max_total_usd.used, lim.max_total_usd.limit, lim.max_total_usd.raised,
+        true, lim.max_total_usd.unknown)];
     for (const m of c.members) {
       const b = m.budget || {};
       if (b.usd) rows.push(limitRow(t("limit_member_usd", m.member), b.usd.used, b.usd.limit, b.usd.raised, true,
@@ -3979,7 +4306,10 @@
         def: g.different_vendor_review }),
       [["max_steps", "fMaxSteps"], ["max_total_usd", "fMaxTotalUsd"], ["max_dispatcher_turns", "fMaxDispatcherTurns"],
         ["max_rejections_in_a_row", "fMaxRejections"], ["identical_assignments", "fIdenticalAssignments"],
-        ["max_attach_chars", "fMaxAttachChars"]].map(([k, label]) => field(t(label), d, ["guards", k], { number: true,
+        ["max_attach_chars", "fMaxAttachChars"],
+        ["dispatcher_timeout_seconds", "fDispatcherTimeout"], ["work_timeout_seconds", "fWorkTimeout"],
+        ["max_dispatcher_turn_steps", "fMaxDispatcherTurnSteps"],
+        ["max_work_turn_steps", "fMaxWorkTurnSteps"]].map(([k, label]) => field(t(label), d, ["guards", k], { number: true,
         def: g[k] === null || g[k] === undefined ? t("noLimit") : g[k] }))),
     el("h3", { text: t("setOther") }), el("div", { class: "form-grid" },
       field(t("fMaxResultChars"), d, ["max_result_chars"], { number: true, def: eff.max_result_chars }),
@@ -4199,6 +4529,7 @@
       node.textContent = t(node.getAttribute("data-i18n"));
     });
     document.getElementById("lang").textContent = t("langSwitch");
+    applyTheme();
     if (app.banner) setBanner(app.banner);
     setConn(app.conn); // in the new language at once
     renderNotify();
@@ -4252,6 +4583,15 @@
   function main() {
     readToken();
     renderStatic();
+    document.getElementById("theme").addEventListener("click", () => {
+      app.theme = L.nextTheme(app.theme);
+      try {
+        localStorage.setItem(THEME_KEY, app.theme);
+      } catch (e) {
+        // kept for this page only
+      }
+      applyTheme();
+    });
     document.getElementById("lang").addEventListener("click", () => {
       app.lang = app.lang === "zh" ? "en" : "zh";
       localStorage.setItem(LANG_KEY, app.lang);
@@ -4283,10 +4623,11 @@
     });
     // The runs list is read in the background too, so that the tab's title
     // says when a run waits for an answer even while another tab is in front.
-    app.timers.push(setInterval(loadRuns, 5000), setInterval(tick, 1000));
+    app.timers.push(setInterval(loadRuns, 5000), setInterval(tick, 1000), setInterval(loadSession, 30000));
     const last = sessionStorage.getItem(RUN_KEY);
     if (last && app.token) openRun(last);
     else renderHome();
+    loadSession();
     loadRuns();
   }
 

@@ -100,7 +100,8 @@ class ScriptedMember(Adapter):
                  reply: str = "done", cost_usd: Optional[float] = 0.01, tokens: int = 1000,
                  write: bool = False, fail: Optional[ErrorEvent] = None,
                  raise_exc: Optional[BaseException] = None,
-                 actions: Sequence = ()) -> None:
+                 actions: Sequence = (),
+                 steps: Optional[Sequence[str]] = None) -> None:
         self.levels = tuple(levels)
         self.files = list(files)
         self.reply = reply
@@ -110,6 +111,7 @@ class ScriptedMember(Adapter):
         self.fail = fail
         self.raise_exc = raise_exc
         self.actions = list(actions)
+        self.steps = None if steps is None else list(steps)
         self.turns: List[Turn] = []
 
     def detect(self) -> Detected:
@@ -121,7 +123,11 @@ class ScriptedMember(Adapter):
     def _run(self, turn: Turn):
         self.turns.append(turn)
         yield SessionEvent(f"{turn.member}-{len(self.turns)}")
-        yield StepEvent(f"working at level {turn.level.value}")
+        if self.steps is None:
+            yield StepEvent(f"working at level {turn.level.value}")
+        else:
+            for step in self.steps:
+                yield StepEvent(step)
         if self.actions:
             self.actions.pop(0)(turn)
         if self.raise_exc is not None:

@@ -65,10 +65,12 @@ class MessageError(ValueError):
 
 @dataclass(frozen=True)
 class Target:
-    """Who a direct assignment is for, and at which level."""
+    """Who a direct assignment is for, at which level, and with what optional
+    [checks] role."""
 
     member: str
     level: Level
+    role: Optional[str] = None
 
 
 def _name(raw: str) -> str:
@@ -173,17 +175,29 @@ def default_level(usable: Sequence[Level]) -> Optional[Level]:
 
 
 def direct_target(text: str, config: RunConfig, levels: Mapping[str, Iterable[Level]], *,
-                  member: Optional[str] = None, level: Optional[str] = None
+                  member: Optional[str] = None, level: Optional[str] = None,
+                  role: Optional[str] = None
                   ) -> Optional[Target]:
-    """Who a message is for and at which level (None: the dispatcher).
-    Raises ``MessageError`` when the message cannot be sent as it is."""
+    """Who a message is for, at which level, and with what optional [checks]
+    role (None: the dispatcher). Raises ``MessageError`` when the message
+    cannot be sent as it is."""
     ids = [m.id for m in config.members]
     to = addressee(text, ids, config.dispatcher, member)
     if to is None:
         if level is not None:
             raise MessageError("A level only goes with a message to a member (@name).",
                                "level_without_member")
+        if role is not None and role != "":
+            raise MessageError("A role only goes with a message to a member (@name).",
+                               "role_without_member")
         return None
+    norm_role: Optional[str] = None
+    if role is not None and role != "":
+        found = config.role(role)
+        if found is None or not found.checks:
+            raise MessageError(f"{role!r} is not a review or test role ([checks]) in the "
+                               "settings; nothing was sent.", "bad_role")
+        norm_role = found.id
     usable = usable_levels(config, levels, to)
     if not usable:
         raise MessageError(f"@{to} cannot be given work on this system (its tool is missing or "
@@ -194,7 +208,7 @@ def direct_target(text: str, config: RunConfig, levels: Mapping[str, Iterable[Le
             names = ", ".join(lv.value for lv in usable)
             raise MessageError(f"@{to} can only work at {names}; choose the level.",
                                "level_required")
-        return Target(to, chosen)
+        return Target(to, chosen, norm_role)
     try:
         wanted = Level(level)
     except ValueError:
@@ -204,7 +218,7 @@ def direct_target(text: str, config: RunConfig, levels: Mapping[str, Iterable[Le
         names = ", ".join(lv.value for lv in usable)
         raise MessageError(f"@{to} may work at {names} here, not at {wanted.value} (its ceiling "
                            "or its tool sets this); nothing was sent.", "level_ceiling")
-    return Target(to, wanted)
+    return Target(to, wanted, norm_role)
 
 
 # -- debates, races and splits ------------------------------------------------

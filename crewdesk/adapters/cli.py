@@ -64,7 +64,8 @@ def platform_key(platform: Optional[str] = None) -> str:
 
 _AUTH_PATTERNS = re.compile(
     r"not logged in|log ?in|sign ?in|signed out|unauthori[sz]ed|authenticat|invalid api key|"
-    r"api key|credential|\b401\b|\b403\b|forbidden",
+    r"api key|credential|account verification|verify your account|validation_required|"
+    r"\b401\b|\b403\b|forbidden",
     re.IGNORECASE,
 )
 _QUOTA_PATTERNS = re.compile(
@@ -207,6 +208,12 @@ class Translator:
         self.turn = turn
         self.saw_final = False
         self.saw_error = False
+        self._recognised = False
+
+    def recognise(self) -> None:
+        """Mark the current input line as a known protocol message even when it
+        emits no AgentEvent (so it is not reported as unrecognised)."""
+        self._recognised = True
 
     def feed(self, line: str) -> Iterable[AgentEvent]:
         raise NotImplementedError
@@ -345,14 +352,19 @@ class CliAdapter(Adapter):
         ignored: List[str] = []
         self.last_ignored = ignored
         abort: Optional[Abort] = None
+        total_timeout = self.total_timeout if turn.timeout_seconds is None else turn.timeout_seconds
+        idle_timeout = self.idle_timeout
+        if idle_timeout is not None and total_timeout is not None:
+            idle_timeout = min(idle_timeout, total_timeout)
         with LineProcess(launch.argv, cwd=turn.workdir, env=launch.env,
-                         input_text=launch.input_text, idle_timeout=self.idle_timeout,
-                         total_timeout=self.total_timeout) as proc:
+                         input_text=launch.input_text, idle_timeout=idle_timeout,
+                         total_timeout=total_timeout) as proc:
             self.last_process = proc
             try:
                 for line in proc.lines():
+                    translator._recognised = False
                     events = list(translator.feed(line))
-                    if not events and line.strip():
+                    if not events and not translator._recognised and line.strip():
                         ignored.append(line[:200])
                     for event in events:
                         yield from self._note(translator, event)
@@ -370,7 +382,7 @@ class CliAdapter(Adapter):
             # test that connects somewhere), not the tool's failure.
             offline = self.stderr_says_offline(proc.stderr_text())
             if proc.timed_out:
-                limit = self.idle_timeout if proc.timed_out == "idle" else self.total_timeout
+                limit = idle_timeout if proc.timed_out == "idle" else total_timeout
                 yield from self._note(translator, ErrorEvent(
                     ErrorCategory.NETWORK if offline else ErrorCategory.OTHER,
                     f"{self.executable} was stopped: {proc.timed_out} timeout "
@@ -416,7 +428,9 @@ class CliAdapter(Adapter):
         parts = []
         if proc.incomplete_last_line:
             parts.append("output ended with an incomplete line")
-        if proc.killed and not proc.timed_out:
+        if proc.stopped and not proc.timed_out:
+            parts.append("the process was stopped")
+        elif proc.killed and not proc.timed_out:
             parts.append("the process was stopped because it did not exit")
         if ignored:
             parts.append(f"{len(ignored)} unrecognised line(s), last: {ignored[-1]!r}")

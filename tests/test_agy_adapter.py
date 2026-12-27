@@ -248,6 +248,35 @@ class AgyDetectTests(unittest.TestCase):
         self.assertEqual(adapter.levels_for("win32"), ())
         self.assertEqual(adapter.levels_for("darwin"), ())
 
+    def test_account_verification_error_is_auth(self):
+        from crewdesk.adapters.cli import classify_error
+        msg = "Account verification is required for your personal Antigravity plan (403 VALIDATION_REQUIRED)"
+        self.assertIs(classify_error(msg), ErrorCategory.AUTH)
+        self.assertIs(classify_error("Please verify your account to continue"), ErrorCategory.AUTH)
+        self.assertIs(classify_error("VALIDATION_REQUIRED"), ErrorCategory.AUTH)
+        adapter = TestAgy(fake_command("fake_agy"))
+        with mock.patch.object(adapter, "_models_output", return_value=(1, "", msg)):
+            found = adapter.detect()
+        self.assertTrue(found.installed)
+        self.assertIs(found.signed_in, False)
+        self.assertIn("Account verification", found.detail)
+
+    @unittest.skipIf(os.name == "nt", "symbolic links need extra rights on Windows")
+    def test_symlinked_workdir_covers_both_forms(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as base:
+            real_dir = os.path.realpath(os.path.join(base, "real-proj"))
+            os.makedirs(real_dir)
+            link_dir = os.path.join(base, "link-proj")
+            os.symlink(real_dir, link_dir)
+            settings = level_settings(Level.RUN, link_dir)
+            allow = settings["permissions"]["allow"]
+            deny = settings["permissions"]["deny"]
+            for root in (link_dir, real_dir):
+                self.assertIn(f"read_file({os.path.join(root, '.git')})", allow)
+                for name in (".agents", ".gemini", ".git"):
+                    self.assertIn(f"write_file({os.path.join(root, name)})", deny)
+
 
 if __name__ == "__main__":
     unittest.main()

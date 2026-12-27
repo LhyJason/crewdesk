@@ -217,14 +217,17 @@ class OpenAICompatibleAdapter(Adapter):
         parts: List[str] = []
         reported = False
         usage: Optional[UsageEvent] = None
+        total_timeout = (self.config.total_timeout if turn.timeout_seconds is None
+                         else turn.timeout_seconds)
+        idle_timeout = min(self.config.idle_timeout, total_timeout)
         started = time.monotonic()
         try:
-            with urllib.request.urlopen(request, timeout=self.config.idle_timeout) as response:
+            with urllib.request.urlopen(request, timeout=idle_timeout) as response:
                 for raw in response:
-                    if time.monotonic() - started > self.config.total_timeout:
+                    if time.monotonic() - started > total_timeout:
                         yield ErrorEvent(ErrorCategory.OTHER,
                                          f"stopped: total timeout of "
-                                         f"{self.config.total_timeout:.0f}s exceeded")
+                                         f"{total_timeout:.0f}s exceeded")
                         return
                     line = raw.decode("utf-8", "replace").strip()
                     if not line.startswith("data:"):
@@ -269,7 +272,7 @@ class OpenAICompatibleAdapter(Adapter):
             # either a connection that never came up or a server gone quiet;
             # both are reported as network trouble.
             yield ErrorEvent(ErrorCategory.NETWORK, with_network_hint(
-                f"stopped: no data for {self.config.idle_timeout:.0f}s"))
+                f"stopped: no data for {idle_timeout:.0f}s"))
             return
         except (OSError, ValueError) as exc:
             message = self._scrub(f"request failed: {type(exc).__name__}: {exc}", key)

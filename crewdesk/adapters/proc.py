@@ -133,7 +133,7 @@ class StopScope:
             self.stopped = True
             procs = list(self._procs)
         for proc in procs:
-            proc._kill()
+            proc._stop()
 
     def _add(self, proc: "LineProcess") -> bool:
         """Track ``proc``; False when the scope is already stopped."""
@@ -174,6 +174,7 @@ class LineProcess:
         self.total_timeout = total_timeout
         self.incomplete_last_line = False
         self.killed = False
+        self.stopped = False
         self.timed_out: Optional[str] = None  # "idle" | "total"
         self._proc: Optional[subprocess.Popen] = None
         self._started_at = 0.0
@@ -213,7 +214,7 @@ class LineProcess:
             raise AdapterError(f"could not start {self.argv[0]!r} in {self.cwd!r}: {exc}") from None
         self._started_at = time.monotonic()
         if self._scope is not None and not self._scope._add(self):
-            self._kill()
+            self._stop()
         self._spawn(self._drain_stderr)
         self._spawn(self._read_stdout)
         if self.input_text is not None:
@@ -293,6 +294,10 @@ class LineProcess:
         thread = threading.Thread(target=target, daemon=True)
         thread.start()
         self._threads.append(thread)
+
+    def _stop(self) -> None:
+        self.stopped = True
+        self._kill()
 
     def _kill(self) -> None:
         proc = self._proc

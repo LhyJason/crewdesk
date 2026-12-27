@@ -923,7 +923,9 @@ class LaunchPageTest(unittest.TestCase):
         self.assertIn("if (run.closed || app.stopped) return;", function_of(app, "startStream"))
         self.assertIn("if (app.stopped) throw", function_of(app, "api"))
         self.assertNotIn("setInterval(loadRuns, 5000);\n", app)  # kept in app.timers
-        self.assertIn("app.timers.push(setInterval(loadRuns, 5000), setInterval(tick, 1000));", app)
+        self.assertIn(
+            "app.timers.push(setInterval(loadRuns, 5000), setInterval(tick, 1000), setInterval(loadSession, 30000));",
+            app)
         self.assertIn("恢复任务", text_of("zh", "stopServerText"))
         self.assertIn("安全", text_of("zh", "stopServerText"))
         self.assertIn("resumed", text_of("en", "stopServerText"))
@@ -1269,14 +1271,14 @@ class DisplayValueTest(unittest.TestCase):
             # (not as the end of "valueText(...)", which is what replaced it)
             self.assertIsNone(re.search(r"(?<![A-Za-z])" + re.escape(raw), app), raw)
         self.assertEqual(app.count('t("level", valueText("level", '), 6)
-        self.assertEqual(app.count('t("role", valueText("role", '), 4)
+        self.assertEqual(app.count('t("role", valueText("role", '), 7)
         self.assertEqual(app.count('t("effort", valueText("effort", '), 2)
         self.assertIn('valueText("effort", v.dispatcher_effort)', app)
         # Team table, checks, cost, roles line, tools table, level pickers.
         self.assertIn('el("td", { text: valueText("level", m.ceiling) })', app)
         self.assertIn('valueText("effort", m.effort)', app)
         self.assertIn('m.levels.map((lv) => valueText("level", lv))', app)
-        self.assertIn('valueText("billing", r.billing === "subscription" ? "subscription" : "api", true)', app)
+        self.assertIn('L.costBillingText(r.billing, t("billingSubscription"), t("billingApi"), app.lang)', app)
         self.assertIn('roles.map((r) => valueText("role", r))', app)
         self.assertIn('items.map((x) => valueText("effort", x))', app)
         self.assertEqual(app.count('text: valueText("level", lv, true)'), 2)
@@ -1423,6 +1425,354 @@ class LaunchPolishTest(unittest.TestCase):
         self.assertEqual(text_of("zh", "resumedLine"), "恢复了这个任务")
         self.assertIn("恢复任务", text_of("zh", "composerNotHere"))
         self.assertNotIn("「继续」", text_of("zh", "composerNotHere"))
+
+    def test_home_team_table_shows_member_name_with_id_fallback(self):
+        fn = function_of(web_text("app.js"), "renderHome")
+        self.assertIn('(typeof m.name === "string" && m.name.trim()) ? m.name.trim() : m.id', fn)
+        self.assertNotIn('el("td", { text: m.id })', fn)
+        if NODE is not None:
+            script = (
+                "const fn = (m) => (typeof m.name === 'string' && m.name.trim()) ? m.name.trim() : m.id;"
+                "console.log(JSON.stringify([{id:'a',name:'Alice'},{id:'b',name:'  '},{id:'c'}].map(fn)));"
+            )
+            done = subprocess.run([NODE, "-e", script], capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(done.stdout), ["Alice", "b", "c"])
+
+
+class DirectionBPageTest(unittest.TestCase):
+    """UI Direction B ('对话群') tokens, theme toggle, vendor-neutral avatars,
+    merged dispatcher bubbles, sticky pending bar, quick @ chips, and
+    pre-release #11 (no dispatcher note box on direct @name pauses)."""
+
+    @unittest.skipIf(NODE is None, "Node.js is not installed")
+    def test_direct_pause_hides_dispatcher_note_box(self):
+        cases = [
+            {"kind": "message"},
+            {"kind": "guard", "rule": "write_approval"},
+            {"kind": "guard", "rule": "write_approval", "message": "m2"},
+            {"kind": "snapshot", "message": "m2"},
+            {"kind": "guard", "rule": "write_approval", "message": "m2", "mode": "race"},
+            {"kind": "split", "message": "m3", "mode": "split"},
+            None,
+        ]
+        got = run_logic("out = data.map((p) => L.pauseHasNote(p))", cases)
+        self.assertEqual(got, [False, True, False, False, True, True, False])
+
+    @unittest.skipIf(NODE is None, "Node.js is not installed")
+    def test_theme_avatar_and_merge_helpers(self):
+        got = run_logic(
+            "out = {"
+            " themes: [L.normalizeTheme('dark'), L.normalizeTheme('light'),"
+            "   L.normalizeTheme('system'), L.normalizeTheme('other'), L.normalizeTheme(null)],"
+            " next: [L.nextTheme('system'), L.nextTheme('dark'), L.nextTheme('light')],"
+            " initials: [L.memberInitials('claude', 'Claude'), L.memberInitials('dsh', ''),"
+            "   L.memberInitials('x', '小明'), L.memberInitials('a', 'A'), L.memberInitials('', '')],"
+            " tones: ['claude', 'agy', 'dsh', 'codex'].map((id) => L.memberTone(id)),"
+            " toneSame: L.memberTone('claude') === L.memberTone('claude'),"
+            " differs: [L.modelDiffers('sonnet', 'opus'), L.modelDiffers('Sonnet', 'sonnet'),"
+            "   L.modelDiffers('', 'opus'), L.modelDiffers(null, 'opus')],"
+            " merge: [L.canMergeDecision({ hasDecision: false }, { kind: 'decision' }),"
+            "   L.canMergeDecision({ hasDecision: true }, { kind: 'decision' }),"
+            "   L.canMergeDecision(null, { kind: 'decision' }),"
+            "   L.canMergeDecision({ hasDecision: false }, { kind: 'work_start' })]"
+            "}", None)
+        self.assertEqual(got["themes"], ["dark", "light", "system", "system", "system"])
+        self.assertEqual(got["next"], ["dark", "light", "system"])
+        self.assertEqual(got["initials"], ["Cl", "Ds", "小", "A", "?"])
+        self.assertTrue(all(isinstance(t, int) and 0 <= t <= 5 for t in got["tones"]))
+        self.assertTrue(got["toneSame"])
+        self.assertEqual(got["differs"], [True, False, False, False])
+        self.assertEqual(got["merge"], [True, False, False, False])
+
+    def test_direction_b_palette_guard_color_and_csp(self):
+        css = web_text("style.css")
+        html = web_text("index.html")
+        app = web_text("app.js")
+        # Dark 0.7 baseline under both prefers-color-scheme and explicit data-theme="dark".
+        for tok in ("--bg: #12141a", "--surface: #1c1f28", "--side: #0e1015",
+                    "--accent: #98a3ff", "--disp: #cfa8f5", "--wait: #f3bf66"):
+            with self.subTest(tok=tok):
+                self.assertEqual(css.count(tok), 2)
+        self.assertIn(':root:not([data-theme="light"])', css)
+        self.assertIn(':root[data-theme="dark"]', css)
+        # Guard color is amber, not red.
+        self.assertIn("--guard: var(--wait);", css)
+        self.assertNotIn("--guard: var(--bad)", css)
+        # UI font on prose/controls.
+        self.assertIn("font: 14.5px/1.55 var(--ui);", css)
+        self.assertRegex(css, r"pre\.text \{[^}]*font-family: var\(--ui\);")
+        # Strict CSP: no inline style attrs or data: URLs.
+        self.assertNotRegex(html, r'\sstyle\s*=')
+        self.assertNotRegex(app, r'\bstyle\s*:')
+        self.assertNotIn("data:image", html + css + app)
+        # Key UI hooks exist.
+        self.assertIn('id="theme"', html)
+        self.assertIn("pending-bar", app)
+        self.assertIn("quick-at", app)
+        self.assertIn("meta-details", app)
+        self.assertIn("L.canMergeDecision(", app)
+        self.assertIn("L.memberInitials(", app)
+        self.assertIn("L.modelDiffers(", app)
+        # No vendor brand names in executable JS (ignoring comments).
+        code_only = "\n".join(line for line in app.splitlines() if not line.lstrip().startswith("//"))
+        self.assertNotRegex(code_only, r"(?i)claude|codex|deepseek|anthropic|openai")
+
+
+class CopyPolishBatch4Test(unittest.TestCase):
+    """0.1.2 batch 4 (C1-C8): localized note explanations, concise Cost tab
+    billing text, hiding duplicate mode step roles, and interrupted direct/mode
+    resume hint."""
+
+    @unittest.skipIf(NODE is None, "Node.js is not installed")
+    def test_note_explain_and_i18n_keys(self):
+        cases = [
+            {"kind": "note", "note_kind": "snapshot", "of": "a2", "error": False, "changes": 3},
+            {"kind": "note", "note_kind": "snapshot", "of": "a2", "error": False, "changes": 0},
+            {"kind": "note", "note_kind": "snapshot", "of": "a2", "error": True, "changes": 0},
+            {"kind": "note", "note_kind": "undo", "undo_id": "u1", "target": "a2", "mode": "alone", "error": False},
+            {"kind": "note", "note_kind": "undo", "undo_id": "u2", "target": "a2", "mode": "and_later", "error": False},
+            {"kind": "note", "note_kind": "undo", "undo_id": "u3", "target": "a3", "mode": "alone",
+             "purpose": "race_restore", "message": "m2", "error": False},
+            {"kind": "note", "note_kind": "undo", "undo_id": "u4", "target": "a3", "mode": "alone",
+             "purpose": "race_pick", "message": "m2", "error": False},
+            {"kind": "note", "note_kind": "undo", "undo_id": "u5", "target": "a2", "mode": "alone", "error": True},
+            {"kind": "note", "note_kind": "snapshots_removed", "count": 4},
+            {"kind": "note", "text": "plain"},
+            {"kind": "other"},
+        ]
+        got = run_logic("out = data.map((v) => L.noteExplain(v))", cases)
+        self.assertEqual(got, [
+            ["note_snapshot_changes", ["a2", 3]],
+            ["note_snapshot_clean", ["a2"]],
+            ["note_snapshot_failed", ["a2"]],
+            ["note_undo_alone", ["u1", "a2"]],
+            ["note_undo_and_later", ["u2", "a2"]],
+            ["note_undo_race_restore", ["a3", "m2"]],
+            ["note_undo_race_pick", ["a3", "m2"]],
+            ["note_undo_failed", ["u5", "a2"]],
+            ["note_snapshots_removed", [4]],
+            None,
+            None,
+        ])
+        for item in got:
+            if item:
+                for lang in ("zh", "en"):
+                    self.assertTrue(text_of(lang, item[0]).strip())
+
+    @unittest.skipIf(NODE is None, "Node.js is not installed")
+    def test_cost_billing_text_and_settings_kept(self):
+        got = run_logic(
+            "out = [L.costBillingText('subscription', '订阅', 'API', 'zh'),"
+            " L.costBillingText('api', '订阅', 'API', 'zh'),"
+            " L.costBillingText('subscription', 'subscription', 'API', 'en'),"
+            " L.costBillingText('api', 'subscription', 'API', 'en')]", None)
+        self.assertEqual(got, ["订阅", "API", "Subscription", "API"])
+        app = web_text("app.js")
+        self.assertIn('field(t("fBilling"), d, base.concat("billing"), { options: s.billing, kind: "billing"', app)
+
+    def test_app_hooks_for_c2_c4_c8(self):
+        app = web_text("app.js")
+        self.assertIn('explained(L.noteExplain(v), v.text, "small")', app)
+        self.assertIn('partTag(v.part), !v.step && v.role ? tag(t("role", valueText("role", v.role))) : null,', app)
+        self.assertIn("if (p.last_interrupted) {", app)
+        self.assertIn('t("pendingWaitInterrupted")', app)
+        for lang in ("zh", "en"):
+            self.assertTrue(text_of(lang, "pendingWaitInterrupted").strip())
+
+    def test_server_note_metadata_and_last_interrupted_context(self):
+        from crewdesk.protocol import LogRecord, PauseKind, RecordType, Source
+        from crewdesk.engine.log import RunState
+        # SNAPSHOT, UNDO, SNAPSHOTS_REMOVED metadata in record_view.
+        tree = "0" * 40
+        refs_hash = "a" * 64
+        git_state = {"head": tree, "branch": "main", "refs": refs_hash}
+        replayer = server.Replayer()
+        cfg = team().to_json()
+        replayer.apply(LogRecord(
+            seq=1, ts="2026-12-27T00:00:01+00:00", type=RecordType.RUN_STARTED, source=Source.USER,
+            data={"run_id": "r0", "request": "@cat edit", "to": "cat", "level": "edit"}))
+        replayer.apply(LogRecord(
+            seq=2, ts="2026-12-27T00:00:01+00:00", type=RecordType.RUN_CONFIG, source=Source.ENGINE,
+            data={"config": cfg, "workdir": "/tmp/p"}))
+        replayer.apply(LogRecord(
+            seq=3, ts="2026-12-27T00:00:02+00:00", type=RecordType.SNAPSHOT, source=Source.ENGINE,
+            data={"snapshot_id": "s1", "kind": "before", "of": "a1", "tree": tree,
+                  "ref": "refs/crewdesk/r0/s1", "files": 2, "bytes": 10, "not_covered": [], "git": git_state}))
+        replayer.apply(LogRecord(
+            seq=4, ts="2026-12-27T00:00:03+00:00", type=RecordType.ASSIGNMENT_STARTED, source=Source.ENGINE,
+            data={"assignment_id": "a1", "member": "cat", "adapter": "cat-tool", "purpose": "work",
+                  "message": "m1", "snapshot": "s1",
+                  "turn": {"member": "cat", "level": "edit", "brief": "edit", "workdir": "/tmp/p"}}))
+        replayer.apply(LogRecord(
+            seq=5, ts="2026-12-27T00:00:04+00:00", type=RecordType.ASSIGNMENT_FINISHED, source=Source.ENGINE,
+            data={"assignment_id": "a1", "status": "ok"}))
+        snap_after = LogRecord(
+            seq=6, ts="2026-12-27T00:00:05+00:00", type=RecordType.SNAPSHOT, source=Source.ENGINE,
+            data={"snapshot_id": "s2", "kind": "after", "of": "a1", "tree": tree,
+                  "ref": "refs/crewdesk/r0/s2", "files": 2, "bytes": 12, "not_covered": [], "git": git_state,
+                  "changes": [{"path": "a.py", "change": "modified"}, {"path": "b.py", "change": "added"}],
+                  "git_changes": []})
+        v_snap = replayer.apply(snap_after)["view"]
+        self.assertEqual((v_snap["kind"], v_snap["note_kind"], v_snap["of"], v_snap["error"], v_snap["changes"]),
+                         ("note", "snapshot", "a1", False, 2))
+        replayer.apply(LogRecord(
+            seq=7, ts="2026-12-27T00:00:05+00:00", type=RecordType.SNAPSHOT, source=Source.ENGINE,
+            data={"snapshot_id": "s3", "kind": "before", "of": "u1", "tree": tree,
+                  "ref": "refs/crewdesk/r0/s3", "files": 2, "bytes": 12, "not_covered": [], "git": git_state}))
+        replayer.apply(LogRecord(
+            seq=8, ts="2026-12-27T00:00:06+00:00", type=RecordType.SNAPSHOT, source=Source.ENGINE,
+            data={"snapshot_id": "s4", "kind": "after", "of": "u1", "tree": tree,
+                  "ref": "refs/crewdesk/r0/s4", "files": 2, "bytes": 10, "not_covered": [], "git": git_state,
+                  "changes": [], "git_changes": []}))
+        undo_rec = LogRecord(
+            seq=9, ts="2026-12-27T00:00:06+00:00", type=RecordType.UNDO, source=Source.USER,
+            data={"undo_id": "u1", "target": "a1", "mode": "alone", "undoes": ["a1"], "restores": [], "overwrote": []})
+        v_undo = replayer.apply(undo_rec)["view"]
+        self.assertEqual((v_undo["kind"], v_undo["note_kind"], v_undo["undo_id"], v_undo["target"], v_undo["mode"],
+                          v_undo["error"]),
+                         ("note", "undo", "u1", "a1", "alone", False))
+        replayer.apply(LogRecord(
+            seq=10, ts="2026-12-27T00:00:07+00:00", type=RecordType.RUN_FINISHED, source=Source.USER,
+            data={"status": "stopped"}))
+        rem_rec = LogRecord(
+            seq=11, ts="2026-12-27T00:00:07+00:00", type=RecordType.SNAPSHOTS_REMOVED, source=Source.USER,
+            data={"refs": ["refs/crewdesk/r0/s1", "refs/crewdesk/r0/s2"]})
+        v_rem = replayer.apply(rem_rec)["view"]
+        self.assertEqual((v_rem["kind"], v_rem["note_kind"], v_rem["count"]),
+                         ("note", "snapshots_removed", 2))
+
+        # pause_context marks last_interrupted only when the latest direct/mode step was interrupted.
+        st_int = RunState()
+        st_int.apply(LogRecord(
+            seq=1, ts="2026-12-27T00:00:01+00:00", type=RecordType.RUN_STARTED, source=Source.USER,
+            data={"run_id": "r1", "request": "@cat hi", "to": "cat", "level": "read"}))
+        st_int.apply(LogRecord(
+            seq=2, ts="2026-12-27T00:00:01+00:00", type=RecordType.RUN_CONFIG, source=Source.ENGINE,
+            data={"config": cfg, "workdir": "/tmp/p"}))
+        st_int.apply(LogRecord(
+            seq=3, ts="2026-12-27T00:00:02+00:00", type=RecordType.ASSIGNMENT_STARTED, source=Source.ENGINE,
+            data={"assignment_id": "a1", "member": "cat", "adapter": "cat-tool", "purpose": "work",
+                  "message": "m1",
+                  "turn": {"member": "cat", "level": "read", "brief": "hi", "workdir": "/tmp/p"}}))
+        st_int.apply(LogRecord(
+            seq=4, ts="2026-12-27T00:00:03+00:00", type=RecordType.ASSIGNMENT_FINISHED, source=Source.ENGINE,
+            data={"assignment_id": "a1", "status": "error",
+                  "error": {"category": "other", "message": "interrupted: engine stopped"}}))
+        self.assertTrue(server.pause_context(st_int, PauseKind.MESSAGE, None).get("last_interrupted"))
+
+        st_ok = RunState()
+        st_ok.apply(LogRecord(
+            seq=1, ts="2026-12-27T00:00:01+00:00", type=RecordType.RUN_STARTED, source=Source.USER,
+            data={"run_id": "r2", "request": "@cat hi", "to": "cat", "level": "read"}))
+        st_ok.apply(LogRecord(
+            seq=2, ts="2026-12-27T00:00:01+00:00", type=RecordType.RUN_CONFIG, source=Source.ENGINE,
+            data={"config": cfg, "workdir": "/tmp/p"}))
+        st_ok.apply(LogRecord(
+            seq=3, ts="2026-12-27T00:00:02+00:00", type=RecordType.ASSIGNMENT_STARTED, source=Source.ENGINE,
+            data={"assignment_id": "a1", "member": "cat", "adapter": "cat-tool", "purpose": "work",
+                  "message": "m1",
+                  "turn": {"member": "cat", "level": "read", "brief": "hi", "workdir": "/tmp/p"}}))
+        st_ok.apply(LogRecord(
+            seq=4, ts="2026-12-27T00:00:03+00:00", type=RecordType.ASSIGNMENT_FINISHED, source=Source.ENGINE,
+            data={"assignment_id": "a1", "status": "ok"}))
+        self.assertNotIn("last_interrupted", server.pause_context(st_ok, PauseKind.MESSAGE, None))
+
+    def test_app_never_shadows_logic_helper_L(self):
+        app = web_text("app.js")
+        decls = re.findall(r"\b(?:const|let|var)\s+L\s*=", app)
+        self.assertEqual(len(decls), 1, f"expected only outer const L declaration, got: {decls}")
+
+    @unittest.skipIf(NODE is None, "Node.js is not installed")
+    def test_render_cost_runs_in_node_both_languages(self):
+        app = web_text("app.js")
+        fns = ("t", "has", "el", "num", "usd", "partsText", "usdCell", "tokenCell", "valueText", "renderCost")
+        src = "\n".join(function_of(app, name) for name in fns)
+        script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const i18nSrc = fs.readFileSync(process.argv[1], 'utf8');
+const logicSrc = fs.readFileSync(process.argv[2], 'utf8');
+const payload = JSON.parse(fs.readFileSync(0, 'utf8'));
+class FakeNode {
+  constructor(tag) {
+    this.tag = tag;
+    this.props = {};
+    this.children = [];
+    this.textContent = '';
+  }
+  append(...xs) { this.children.push(...xs); }
+  replaceChildren(...xs) { this.children = [...xs]; this.textContent = ''; }
+  setAttribute(k, v) { this.props[k] = v; }
+  addEventListener() {}
+}
+const sandbox = {
+  window: {},
+  Node: FakeNode,
+  document: { createElement: (tag) => new FakeNode(tag), createTextNode: (s) => String(s) },
+  app: { lang: 'zh' },
+};
+vm.createContext(sandbox);
+vm.runInContext(i18nSrc, sandbox);
+vm.runInContext(logicSrc, sandbox);
+sandbox.TEXT = sandbox.window.CREWDESK_TEXT;
+sandbox.L = sandbox.window.CREWDESK_LOGIC;
+vm.runInContext(payload.src, sandbox);
+function collectText(node) {
+  if (typeof node === 'string') return [node];
+  if (!node) return [];
+  const out = [];
+  if (node.textContent) out.push(node.textContent);
+  for (const c of node.children || []) out.push(...collectText(c));
+  return out;
+}
+const res = {};
+for (const lang of ['zh', 'en']) {
+  sandbox.app.lang = lang;
+  const box = new FakeNode('section');
+  sandbox.renderCost(box, payload.summary);
+  res[lang] = collectText(box);
+}
+process.stdout.write(JSON.stringify(res));
+"""
+        summary = {
+            "total": {"usd": 0.05, "subscription_usd": 0.02, "unknown": 0, "tokens": 1200},
+            "rows": [
+                {"member": "lead", "purpose": "dispatch", "billing": "subscription", "counted": False,
+                 "turns": 1, "input_tokens": 500, "output_tokens": 100,
+                 "cache_read_tokens": None, "cache_write_tokens": None, "usd": 0.02, "tool_usd": 0.02, "unknown": 0},
+                {"member": "ann", "purpose": "work", "billing": "api", "counted": True,
+                 "turns": 1, "input_tokens": 500, "output_tokens": 100,
+                 "cache_read_tokens": 0, "cache_write_tokens": 0, "usd": 0.05, "tool_usd": 0.05, "unknown": 0},
+            ],
+            "members": [
+                {"member": "lead", "unknown": 0, "price_set": False, "budget": {}},
+                {"member": "ann", "unknown": 0, "price_set": False, "budget": {}},
+            ],
+            "limits": {
+                "max_steps": {"used": 1, "limit": 10, "raised": False},
+                "max_dispatcher_turns": {"used": 1, "limit": 10, "raised": False},
+                "max_total_usd": {"used": 0.05, "limit": 1.0, "raised": False, "unknown": 0},
+            },
+        }
+        done = subprocess.run(
+            [NODE, "-e", script, os.path.join(WEB, "i18n.js"), os.path.join(WEB, "logic.js")],
+            input=json.dumps({"src": src, "summary": summary}).encode("utf-8"),
+            capture_output=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace"))
+        out = json.loads(done.stdout.decode("utf-8"))
+        self.assertIn("订阅", out["zh"])
+        self.assertIn("API", out["zh"])
+        self.assertNotIn("Subscription（订阅）", out["zh"])
+        self.assertIn("Subscription", out["en"])
+        self.assertIn("API", out["en"])
+
+    def test_chrome_r1_css_fixes(self):
+        css = web_text("style.css")
+        self.assertIn("color-scheme: light;", css)
+        self.assertEqual(css.count("color-scheme: dark;"), 2)
+        self.assertRegex(css, r"\.form-grid \{[^}]*align-items: end;")
+        self.assertIn("scroll-margin-top: 290px;", css)
+        self.assertIn("@media (max-height: 760px)", css)
 
 
 if __name__ == "__main__":

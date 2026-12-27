@@ -181,11 +181,13 @@ class EventLog:
     def create(cls, runs_dir: str, run_id: str, request: str, *, source: Source = Source.USER,
                fsync: bool = True, clock: Optional[Callable[[], datetime]] = None,
                direct: Optional[JsonDict] = None,
-               mode: Optional[JsonDict] = None) -> "EventLog":
+               mode: Optional[JsonDict] = None,
+               review: Optional[object] = None) -> "EventLog":
         """Create a new log and write its ``run_started`` record. ``direct``
-        ({"to": member id, "level": level}) makes the request the user's
-        direct assignment of that member (a first message "@name ...");
-        ``mode`` (``ModeRequest.to_json()``) a debate, race or split."""
+        ({"to": member id, "level": level[, "role": role]}) makes the request
+        the user's direct assignment of that member (a first message "@name ...");
+        ``mode`` (``ModeRequest.to_json()``) a debate, race or split;
+        ``review`` (True or a member id) marks the run as requiring a review."""
         path = log_path(runs_dir, run_id)
         os.makedirs(runs_dir, exist_ok=True)
         try:
@@ -197,8 +199,12 @@ class EventLog:
         data: JsonDict = {"run_id": run_id, "request": request}
         if direct:
             data.update({"to": direct["to"], "level": direct["level"]})
+            if direct.get("role"):
+                data["role"] = direct["role"]
         if mode:
             data.update(mode)
+        if review is True or (isinstance(review, str) and review):
+            data["review"] = review
         log.append(RecordType.RUN_STARTED, source, data)
         return log
 
@@ -346,6 +352,12 @@ class AssignmentState:
         """A work assignment allowed to change files."""
         return self.purpose == "work" and not self.level.within(Level.READ)
 
+    @property
+    def interrupted(self) -> bool:
+        """True when the assignment ended because the run or engine was interrupted."""
+        return (self.status == "error" and isinstance(self.error, dict)
+                and str(self.error.get("message") or "").startswith("interrupted:"))
+
 
 def change_paths(changes: Iterable[JsonDict]) -> List[str]:
     out: List[str] = []
@@ -444,6 +456,7 @@ class UserMessage:
     seq: int
     to: Optional[str] = None  # the member of a direct assignment
     level: Optional[str] = None  # of a direct assignment, or of a race
+    role: Optional[str] = None  # optional [checks] role of a direct assignment
     mode: str = "normal"
     status: str = "noted"
     assignment: Optional[str] = None
@@ -577,6 +590,9 @@ class RunState:
     # asked for and none was done): that rule does not stop a finish again
     # in this run. Only a user_reply sets it.
     report_check_approved: bool = False
+    # Structured review requirement set on run_started (true or member id).
+    review_required: bool = False
+    review_by: Optional[str] = None
     limits: Dict[str, float] = field(default_factory=dict)  # raised limits, see limit_key
     unmeasured_ok: List[str] = field(default_factory=list)  # "total" or member ids
     invalid_streak: int = 0  # malformed decisions in a row
@@ -691,12 +707,19 @@ class RunState:
             raise fail("run already started")
         self.run_id = data["run_id"]
         self.request = data["request"]
+        review = data.get("review")
+        if isinstance(review, str) and review:
+            self.review_required = True
+            self.review_by = review
+        elif review is True:
+            self.review_required = True
+            self.review_by = None
         if data.get("to") is not None:
             # The first message was "@name ...": the request is message m1,
             # a direct assignment, and no dispatcher turn follows it.
             self.messages.append(UserMessage(id="m1", text=data["request"], seq=record.seq,
                                              to=data["to"], level=data["level"],
-                                             status="queued"))
+                                             role=data.get("role"), status="queued"))
             self.direct_only = True
         elif data.get("mode") not in (None, "normal"):
             # The first message was a debate, race or split: message m1. A
@@ -903,6 +926,10 @@ class RunState:
                     self.self_assign_approved = True
             if p.rule == "report_check":
                 self.report_check_approved = True
+                # A report_check pause also includes any finish_check problems,
+                # so approving it approves finishing past both without a second pause.
+                if self.held is not None and "finish_check" not in self.held.approved:
+                    self.held.approved.append("finish_check")
             if p.limit is not None and p.limit.get("unmeasured"):
                 scope = p.limit.get("member") or "total"
                 if scope not in self.unmeasured_ok:
@@ -1069,7 +1096,8 @@ class RunState:
             msg = _mode_message(mid, data, record.seq)
         else:
             msg = UserMessage(id=mid, text=data["text"], seq=record.seq, to=to,
-                              level=data.get("level"), mode=data["mode"],
+                              level=data.get("level"), role=data.get("role"),
+                              mode=data["mode"],
                               status="queued" if to is not None else "noted")
         self.messages.append(msg)
         if msg.plain or msg.mode == "split":

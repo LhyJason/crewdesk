@@ -145,9 +145,11 @@ class CodexLevelTests(unittest.TestCase):
 
     def test_no_bwrap_no_levels(self):
         cls = type("HereCodex", (CodexCliAdapter,),
-                   {"VERIFIED_LEVELS": {platform_key(): tuple(Level)}})
-        with mock.patch.object(box, "find_bwrap", return_value=None):
-            self.assertEqual(cls(["codex"]).supported_levels(), ())
+                   {"VERIFIED_LEVELS": {"linux": tuple(Level)}})
+        with mock.patch("crewdesk.adapters.codex_cli.platform_key", return_value="linux"), \
+                mock.patch("crewdesk.adapters.cli.platform_key", return_value="linux"), \
+                mock.patch.object(box, "find_bwrap", return_value=None):
+            self.assertEqual(cls(["codex"]).supported_levels("linux"), ())
 
     def test_unsupported_levels_raise(self):
         with TempDirTestCase_dir() as workdir:
@@ -426,8 +428,9 @@ class CodexRunTests(CodexRunCase):
 
     def test_without_bwrap_it_refuses(self):
         adapter = TestCodex(fake_command("fake_codex"))
-        with mock.patch.object(box, "require_bwrap",
-                               side_effect=box.BoxUnavailable("no bwrap here")), \
+        with mock.patch("crewdesk.adapters.codex_cli.platform_key", return_value="linux"), \
+                mock.patch.object(box, "require_bwrap",
+                                  side_effect=box.BoxUnavailable("no bwrap here")), \
                 mock.patch.dict(os.environ, {"CODEX_HOME": self.home}):
             events = list(adapter._run(make_turn(self.workdir)))
         self.assertEqual(events[-1].category, ErrorCategory.DENIED)
@@ -664,6 +667,10 @@ class CodexLeftoverTests(CodexRunCase):
                     scope.stop()
         self.assertEqual(self.present(), [])
         self.assertIsInstance(events[-2], ErrorEvent)
+        self.assertIn("the process was stopped", events[-2].message)
+        self.assertNotIn("because it did not exit", events[-2].message)
+        self.assertNotIn("turn.started", events[-2].message)
+        self.assertEqual(self.adapter.last_ignored, [])
         self.assertIn("removed the empty .codex, .agents, .aws", events[-1].text)
 
     def test_removed_when_the_stream_is_closed(self):
@@ -869,10 +876,11 @@ class CodexLeftoverTests(CodexRunCase):
         with mock.patch.object(missing, "base_command", return_value=None):  # not on PATH
             not_found = self.turn("ok", adapter=missing)
         self.assertIn("was not found on PATH", not_found[0].message)
-        no_box = TestCodex(fake_command("fake_codex"))
-        with mock.patch.object(box, "require_bwrap",
-                               side_effect=box.BoxUnavailable("no bwrap here")):
-            boxless = self.turn("ok", adapter=no_box)
+        def fail_box(_argv, _spec):
+            raise box.BoxUnavailable("no bwrap here")
+
+        no_box = TestCodex(fake_command("fake_codex"), wrapper=fail_box)
+        boxless = self.turn("ok", adapter=no_box)
         self.assertIn("refusing to run codex: no bwrap here", boxless[0].message)
         with self.assertRaises(UnsupportedLevel):
             self.turn("ok", level=Level.CHAT)
@@ -1190,6 +1198,43 @@ class CodexTranslatorTests(unittest.TestCase):
     def test_unknown_lines_are_skipped(self):
         self.assertEqual(self.feed({"type": "turn.started"}, {"type": "what"}, [1]), [])
 
+    def test_command_execution_reports_exit_and_scrubbed_output(self):
+        with mock.patch.dict(os.environ, {"FAKE_SECRET_TOKEN": "top-secret-999"}):
+            ok_events = self.feed(
+                {"type": "item.started", "item": {"type": "command_execution",
+                                                  "command": "echo hi"}},
+                {"type": "item.updated", "item": {"type": "command_execution",
+                                                  "command": "echo hi"}},
+                {"type": "item.completed", "item": {"type": "command_execution",
+                                                    "command": "echo hi",
+                                                    "exit_code": 0,
+                                                    "status": "completed",
+                                                    "aggregated_output": "hi top-secret-999\n"}},
+            )
+            fail_events = self.feed(
+                {"type": "item.completed", "item": {"type": "command_execution",
+                                                    "command": "false",
+                                                    "exit_code": 2,
+                                                    "status": "failed",
+                                                    "aggregated_output": "boom top-secret-999"}},
+            )
+        self.assertEqual([e.text for e in ok_events if isinstance(e, StepEvent)], [
+            "command echo hi",
+            "command done (exit 0): echo hi — hi [redacted]",
+        ])
+        self.assertNotIn("top-secret-999", ok_events[-1].text)
+        self.assertEqual([e.text for e in fail_events if isinstance(e, StepEvent)], [
+            "command failed (exit 2): false — boom [redacted]",
+        ])
+        # Known no-op turn.started is marked recognised; unknown event is not.
+        translator = CodexTranslator(make_turn(os.path.realpath(os.sep + "p"), level=Level.RUN))
+        translator._recognised = False
+        self.assertEqual(list(translator.feed(json.dumps({"type": "turn.started"}))), [])
+        self.assertTrue(translator._recognised)
+        translator._recognised = False
+        self.assertEqual(list(translator.feed(json.dumps({"type": "what"}))), [])
+        self.assertFalse(translator._recognised)
+
 
 class CodexSettingsTests(unittest.TestCase):
     def test_builtin_entry(self):
@@ -1212,6 +1257,82 @@ class CodexSettingsTests(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             AdapterSpec.from_json("codex-cli", {"type": "codex-cli", "key_env": "OPENAI_KEY"},
                                   "adapters.codex-cli")
+
+
+class CodexDarwinSeatbeltTests(TempDirTestCase):
+    def setUp(self):
+        super().setUp()
+        self.record = os.path.join(self.tmp, "record.json")
+        self.home = os.path.join(self.tmp, "codex-home")
+        os.makedirs(self.home)
+
+    def _darwin_adapter(self, command=None):
+        cls = type("DarwinCodex", (CodexCliAdapter,),
+                   {"VERIFIED_LEVELS": {"darwin": (Level.READ, Level.RUN)}})
+        return cls(command or fake_command("fake_codex"))
+
+    def test_real_adapter_keeps_darwin_unverified_with_clear_note(self):
+        adapter = CodexCliAdapter(MISSING)
+        self.assertEqual(adapter.VERIFIED_LEVELS, {"linux": (Level.READ, Level.RUN)})
+        self.assertEqual(adapter.supported_levels("darwin"), ())
+        notes = " ".join(adapter.notes("darwin"))
+        self.assertIn("no level of Codex CLI has been verified on darwin", notes)
+
+    def test_darwin_levels_do_not_require_bwrap(self):
+        adapter = self._darwin_adapter(["codex"])
+        with mock.patch("crewdesk.adapters.codex_cli.platform_key", return_value="darwin"), \
+                mock.patch("crewdesk.adapters.cli.platform_key", return_value="darwin"), \
+                mock.patch.object(box, "find_bwrap", return_value=None):
+            self.assertEqual(adapter.levels_for("darwin"), (Level.READ, Level.RUN))
+
+    def test_darwin_argv_uses_permissions_profile_without_sandbox_override(self):
+        from crewdesk.adapters.codex_cli import DARWIN_PERMISSION_PROFILE, DARWIN_PERMISSIONS
+        adapter = self._darwin_adapter(["codex"])
+        for level in (Level.READ, Level.RUN):
+            for resume in (None, "0199-mac"):
+                argv = adapter.argv(make_turn(self.workdir, level=level, resume_session=resume),
+                                    ["codex"], platform="darwin")
+                self.assertNotIn("--sandbox", argv)
+                configs = [argv[i + 1] for i, a in enumerate(argv) if a == "-c"]
+                self.assertIn('approval_policy="never"', configs)
+                self.assertIn(f'default_permissions="{DARWIN_PERMISSION_PROFILE}"', configs)
+                perm = next(c for c in configs if c.startswith(f"permissions.{DARWIN_PERMISSION_PROFILE}="))
+                self.assertEqual(perm, f"permissions.{DARWIN_PERMISSION_PROFILE}={DARWIN_PERMISSIONS[level]}")
+                self.assertIn('"/Users"="deny"', perm)
+                self.assertIn('"/Volumes"="deny"', perm)
+                self.assertIn("network={enabled=false}", perm)
+                if level is Level.RUN:
+                    self.assertIn('".git"="read"', perm)
+                self.assertFalse([c for c in configs if c.startswith("sandbox_mode=")])
+                self.assertFalse([c for c in configs if c.startswith("sandbox_workspace_write.")])
+
+    def test_darwin_end_to_end_skips_bwrap_and_runs_read_run_resume(self):
+        adapter = self._darwin_adapter()
+        env = {"FAKE_CLI_RECORD": self.record, "CODEX_HOME": self.home}
+        with mock.patch("crewdesk.adapters.codex_cli.platform_key", return_value="darwin"), \
+                mock.patch("crewdesk.adapters.cli.platform_key", return_value="darwin"), \
+                mock.patch.object(box, "find_bwrap", return_value=None), \
+                mock.patch.object(box, "wrap", side_effect=AssertionError("must not call bwrap")):
+            with mock.patch.dict(os.environ, dict(env, FAKE_CODEX_SCENARIO="edit")):
+                read_events = list(adapter.run(make_turn(self.workdir, level=Level.READ)))
+            self.assertFalse(os.path.exists(os.path.join(self.workdir, "out.txt")))
+            self.assertFalse([e for e in read_events if isinstance(e, FileEvent)])
+            self.assertIn("file change failed",
+                          " ".join(e.text for e in read_events if isinstance(e, StepEvent)))
+            self.assertEqual(read_json(self.record)["sandbox"], "read-only")
+
+            with mock.patch.dict(os.environ, dict(env, FAKE_CODEX_SCENARIO="edit")):
+                run_events = list(adapter.run(make_turn(self.workdir, level=Level.RUN)))
+            self.assertEqual([e for e in run_events if isinstance(e, FileEvent)], [FileEvent("out.txt")])
+            self.assertEqual(run_events[-1], FinalEvent("done"))
+            self.assertEqual(read_json(self.record)["sandbox"], "workspace-write")
+
+            with mock.patch.dict(os.environ, dict(env, FAKE_CODEX_SCENARIO="ok")):
+                resumed = list(adapter.run(make_turn(self.workdir, level=Level.RUN,
+                                                     resume_session="0199-mac-1")))
+            self.assertTrue(resumed[-1].text.endswith("(resumed)"))
+            self.assertEqual(read_json(self.record)["sandbox"], "workspace-write")
+
 
 
 if __name__ == "__main__":

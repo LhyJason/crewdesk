@@ -423,9 +423,13 @@ when neither browser is found, the page opens in the default browser
 instead (**not verified** without Chrome and Edge installed).
 
 Double-clicking the shortcut while the launcher's server is already running
-does not start a second server, but it opens another window on the same
-server rather than switching to the one that is open (**tested**). Both
-windows work; close the one you do not need.
+does not start a second server. In Chrome or Edge app mode, the launcher now
+looks for the existing window belonging to its dedicated browser profile (the
+default port `8787` keeps `browser-profile\<browser>`; other ports use
+`browser-profile\<browser>-<port>`) and restores/focuses it when found, only
+opening a new window if no window is open (unit-tested via PowerShell AST;
+real desktop Chrome/Edge focus behavior is **not verified** yet). With
+`-Browser default`, it opens the address as before.
 
 ### 3.8 Security notes
 
@@ -512,9 +516,13 @@ its own with `-Distro`.
   sidebar, `Stop CrewDesk.lnk`, or Ctrl-C in the terminal) before upgrading or
   reinstalling CrewDesk. **Tested**: if an older server process (for example
   running under an earlier Python version) is left running while you reinstall
-  with `pipx`, double-clicking `CrewDesk.lnk` reuses the old process and the
-  page can fail with `FileNotFoundError` because the old venv's files were
-  replaced. Stopping the old server and starting again fixes it.
+  with `pipx`, reusing the old process fails to load replaced static files.
+  The server now detects missing assets or a changed on-disk version (returns
+  a bilingual HTTP 503 page instead of `FileNotFoundError`, shows a warning
+  banner on an open page, and the Windows launcher pops up a notice asking you
+  to stop the old server first instead of opening a broken window; covered by
+  unit tests, not yet re-tested across a live `pipx` upgrade). Stopping the
+  old server and starting again fixes it.
 - **`pipx` reports `this record has no preinstall history`**: **Tested** when
   running `uvx pipx install --force` against an older pipx virtual
   environment. Uninstall first, then install again:

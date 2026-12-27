@@ -71,11 +71,12 @@ class LoopTestCase(TempDirTestCase):
         return out
 
     def start(self, *replies, config: Optional[RunConfig] = None,
-              request: str = "写一个统计字数的小工具", **guards) -> Engine:
+              request: str = "写一个统计字数的小工具", review=None, **guards) -> Engine:
         self.dispatcher.add(*replies)
         self.engine = Engine.start(self.runs_dir, request, config or team(**guards),
                                    self.adapters(), self.workdir, run_id="run-1", fsync=False,
-                                   on_record=self.seen.append, workspace=NoSnapshots())
+                                   on_record=self.seen.append, workspace=NoSnapshots(),
+                                   review=review)
         return self.engine
 
     def resume(self) -> Engine:

@@ -49,7 +49,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from crewdesk.engine.gitsafe import GitError, run_git
-from crewdesk.engine.guards import fact_text, uncovered_writes
+from crewdesk.engine.guards import end_checks, fact_text, uncovered_writes
 from crewdesk.engine.kept import (
     DEFAULT_KEPT,
     DEFAULT_KEPT_CHARS,
@@ -430,10 +430,12 @@ def run_entry(state: RunState) -> JsonDict:
     }
     if state.end is not None and state.end.get("say"):
         entry["report" if status == "finished" else "stop_note"] = state.end["say"]
-    if state.end is not None and state.end.get("checks"):
-        # Kept next to the report, so later runs see what the log says
-        # about reviews and tests, not only the dispatcher's words.
-        entry["checks"] = copy.deepcopy(state.end["checks"])
+    if state.end is not None:
+        facts = end_checks(state)
+        if facts:
+            # Kept next to the report (or stop note), so later runs see what
+            # the log says about reviews and tests, not only the report words.
+            entry["checks"] = copy.deepcopy(facts)
     if state.pending is not None:
         entry["waiting_for"] = state.pending.reason
     if undone:

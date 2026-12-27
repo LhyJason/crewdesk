@@ -13,10 +13,18 @@
 </head>
 <body>
 <header class="top">
-  <h1>CrewDesk</h1>
+  <span class="brand">
+    <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
+      <circle cx="8" cy="9" r="3.2"></circle>
+      <circle cx="16.5" cy="9" r="2.7"></circle>
+      <path d="M3.5 18.2c0-2.6 2.1-4.2 4.5-4.2s4.5 1.6 4.5 4.2M13.5 18c.2-1.9 1.6-3.2 3.4-3.2 1.9 0 3.3 1.3 3.6 3.2"></path>
+    </svg>
+    <h1>CrewDesk</h1>
+  </span>
   <span id="conn" class="conn"></span>
   <span class="spacer"></span>
-  <button id="lang" type="button"></button>
+  <button id="theme" type="button" class="ghost-btn"></button>
+  <button id="lang" type="button" class="ghost-btn"></button>
 </header>
 <div id="banner" class="banner" role="alert" hidden></div>
 <div class="layout">

@@ -13,6 +13,7 @@ import threading
 from typing import Callable, Mapping, Optional
 
 from crewdesk.adapters.base import Adapter, UnsupportedLevel, late_events
+from crewdesk.engine.guards import counts_dollars, limit_value, spend
 from crewdesk.engine.log import AssignmentState, EventLog, RunState, replay_file
 from crewdesk.protocol import (
     AgentEvent,
@@ -23,8 +24,11 @@ from crewdesk.protocol import (
     LogRecord,
     Member,
     RecordType,
+    RunConfig,
     Source,
+    StepEvent,
     Turn,
+    UsageEvent,
 )
 
 
@@ -38,15 +42,18 @@ class Executor:
     def __init__(self, log: EventLog, adapters: Mapping[str, Adapter],
                  state: Optional[RunState] = None,
                  on_record: Optional[Callable[[LogRecord], None]] = None,
-                 lock=None) -> None:
+                 lock=None,
+                 config: Optional[RunConfig] = None) -> None:
         """``lock`` is held while a record is written and applied; the engine
         shares its own, so a message the user sends from another thread
-        never lands in the middle of one."""
+        never lands in the middle of one. ``config``, when given, enables
+        per-turn step limits and streaming budget circuit breakers."""
         self.log = log
         self.adapters = dict(adapters)
         self.state = state if state is not None else replay_file(log.path)
         self.on_record = on_record
         self.lock = lock if lock is not None else threading.RLock()
+        self.config = config
 
     def run_assignment(self, member: Member, turn: Turn, *,
                        source: Source = Source.DISPATCHER, purpose: str = "work",
@@ -98,7 +105,7 @@ class Executor:
         try:
             error = self._precheck(member, turn)
             if error is None:
-                error = self._stream(aid, member, turn)
+                error = self._stream(aid, member, turn, purpose)
         except BaseException as exc:
             # KeyboardInterrupt and the like: close the assignment, then let it propagate.
             self._finish(aid, ErrorEvent(ErrorCategory.OTHER, f"interrupted: {type(exc).__name__}"))
@@ -117,7 +124,47 @@ class Executor:
             )
         return None
 
-    def _stream(self, aid: str, member: Member, turn: Turn) -> Optional[ErrorEvent]:
+    def _step_limit(self, purpose: str) -> Optional[int]:
+        if self.config is None:
+            return None
+        g = self.config.guards
+        return g.max_dispatcher_turn_steps if purpose == "dispatch" else g.max_work_turn_steps
+
+    def _streaming_budget_hit(self, member: Member) -> Optional[ErrorEvent]:
+        if self.config is None:
+            return None
+        if counts_dollars(member):
+            total_limit = limit_value(self.state, self.config, "max_total_usd")
+            if total_limit is not None:
+                used = spend(self.state, self.config)
+                if used.usd >= total_limit:
+                    return ErrorEvent(
+                        ErrorCategory.OTHER,
+                        f"stopped: streaming usage reached the run dollar budget "
+                        f"(${used.usd:.4f} / ${total_limit:g})",
+                    )
+            member_limit = limit_value(self.state, self.config, "member_usd", member.id)
+            if member_limit is not None:
+                used = spend(self.state, self.config, member.id)
+                if used.usd >= member_limit:
+                    return ErrorEvent(
+                        ErrorCategory.OTHER,
+                        f"stopped: streaming usage reached member {member.id!r} dollar budget "
+                        f"(${used.usd:.4f} / ${member_limit:g})",
+                    )
+        token_limit = limit_value(self.state, self.config, "member_tokens", member.id)
+        if token_limit is not None:
+            used = spend(self.state, self.config, member.id)
+            if used.tokens >= token_limit:
+                return ErrorEvent(
+                    ErrorCategory.OTHER,
+                    f"stopped: streaming usage reached member {member.id!r} token budget "
+                    f"({used.tokens} / {token_limit:g})",
+                )
+        return None
+
+    def _stream(self, aid: str, member: Member, turn: Turn,
+                purpose: str = "work") -> Optional[ErrorEvent]:
         adapter = self.adapters[member.adapter]
         try:
             events = iter(adapter.run(turn))
@@ -128,6 +175,8 @@ class Executor:
 
         first_error: Optional[ErrorEvent] = None
         saw_final = False
+        step_limit = self._step_limit(purpose)
+        step_count = 0
         with late_events() as late:
             try:
                 while True:
@@ -144,12 +193,25 @@ class Executor:
                             ErrorCategory.OTHER,
                             f"adapter {adapter.id!r} yielded {type(event).__name__}, not an event",
                         )
+                    if isinstance(event, StepEvent):
+                        step_count += 1
+                        if step_limit is not None and step_count > step_limit:
+                            kind = "dispatcher" if purpose == "dispatch" else "work"
+                            return ErrorEvent(
+                                ErrorCategory.OTHER,
+                                f"stopped: {kind} turn exceeded the per-turn step limit "
+                                f"of {step_limit} step(s)",
+                            )
                     self._record(RecordType.AGENT_EVENT, Source.ENGINE,
                                  {"assignment_id": aid, "event": event.to_json()})
                     if isinstance(event, ErrorEvent) and first_error is None:
                         first_error = event
                     elif isinstance(event, FinalEvent):
                         saw_final = True
+                    elif isinstance(event, UsageEvent):
+                        hit = self._streaming_budget_hit(member)
+                        if hit is not None:
+                            return hit
             finally:
                 close = getattr(events, "close", None)
                 if close is not None:

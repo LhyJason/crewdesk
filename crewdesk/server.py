@@ -217,9 +217,11 @@ from crewdesk.engine.gitsafe import GitError
 from crewdesk.engine.guards import (
     assignment_cost,
     counts_dollars,
+    end_checks,
     limit_value,
     member_levels,
     spend,
+    validate_review_request,
 )
 from crewdesk.engine.log import (
     LOG_SUFFIX,
@@ -294,6 +296,40 @@ _TOKEN_SHAPE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 MAX_BODY = 1024 * 1024  # bytes of a JSON request body
 _DRAIN_LIMIT = 8 * MAX_BODY  # a larger refused body is not read at all
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+PACKAGE_INIT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "__init__.py")
+_VERSION_RE = re.compile(r'^__version__\s*=\s*["\']([^"\']+)["\']', re.M)
+_STALE_TEXT = (
+    "CrewDesk files were removed or replaced while this server was running "
+    "(for example after an upgrade or reinstall). Stop this old server "
+    "(Stop CrewDesk or Ctrl-C) and open CrewDesk again."
+)
+_STALE_HTML = (
+    "<!DOCTYPE html>\n"
+    '<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
+    '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+    "<title>CrewDesk</title>\n</head>\n<body>\n"
+    "<h1>CrewDesk</h1>\n"
+    "<p>CrewDesk 在这个服务运行时被升级或重装，旧的网页文件已经不在了。"
+    "请先停掉这个旧服务（运行 Stop CrewDesk，或在它的终端里按 Ctrl-C），再重新打开 CrewDesk。</p>\n"
+    "<p>CrewDesk was upgraded or reinstalled while this server was running, so its web "
+    "files are no longer available. Stop this old server (run Stop CrewDesk, or press "
+    "Ctrl-C in its terminal), then open CrewDesk again.</p>\n"
+    "</body>\n</html>\n"
+).encode("utf-8")
+
+
+def _assets_ok(web_dir: Optional[str] = None) -> bool:
+    return os.path.isfile(os.path.join(WEB_DIR if web_dir is None else web_dir, "index.html"))
+
+
+def _disk_version(init_path: Optional[str] = None) -> Optional[str]:
+    path = PACKAGE_INIT if init_path is None else init_path
+    try:
+        with open(path, encoding="utf-8") as f:
+            match = _VERSION_RE.search(f.read())
+    except OSError:
+        return None
+    return match.group(1) if match else None
 _STATIC_NAME = re.compile(r"^[A-Za-z0-9_-]+\.(?:html|js|css|svg)$")
 _CONTENT_TYPES = {
     "html": "text/html; charset=utf-8",
@@ -475,13 +511,19 @@ def record_view(record: LogRecord, state: RunState,
         view = {"who": "user", "kind": "request", "text": d["request"]}
         if d.get("to"):
             view.update({"message": "m1", "to": d["to"], "level": d["level"]})
+            if d.get("role"):
+                view["role"] = d["role"]
         if d.get("mode") not in (None, "normal"):
             view.update({"message": "m1", **_mode_fields(d)})
+        if d.get("review") is not None:
+            view["review"] = d["review"]
         return view
     if t == RecordType.USER_MESSAGE:
         view = {"who": "user", "kind": "message", "message": d["message_id"],
                 "to": d.get("to"), "level": d.get("level"), "mode": d["mode"],
                 "text": d["text"]}
+        if d.get("role"):
+            view["role"] = d["role"]
         if d["mode"] != "normal":
             view.update(_mode_fields(d))
         return view
@@ -599,8 +641,16 @@ def record_view(record: LogRecord, state: RunState,
     if not line:
         return None
     view = {"who": src, "kind": "note", "text": line["what"]}
-    if t == RecordType.UNDO and d.get("purpose"):
-        view.update({"purpose": d["purpose"], "message": d.get("message_id")})
+    if t == RecordType.SNAPSHOT:
+        view.update({"note_kind": "snapshot", "of": d["of"], "error": bool(d.get("error")),
+                     "changes": len(d.get("changes") or [])})
+    elif t == RecordType.UNDO:
+        view.update({"note_kind": "undo", "undo_id": d["undo_id"], "target": d["target"],
+                     "mode": d["mode"], "error": bool(d.get("error"))})
+        if d.get("purpose"):
+            view.update({"purpose": d["purpose"], "message": d.get("message_id")})
+    elif t == RecordType.SNAPSHOTS_REMOVED:
+        view.update({"note_kind": "snapshots_removed", "count": len(d.get("refs") or [])})
     return view
 
 
@@ -614,6 +664,22 @@ def started_with(state: RunState) -> str:
     return "direct" if first.direct else first.mode
 
 
+def _last_message_interrupted(state: RunState) -> bool:
+    """True when the most recent direct assignment or mode message was
+    interrupted (and is therefore not re-run automatically on resume)."""
+    for m in reversed(state.messages):
+        if not (m.direct or m.mode != "normal"):
+            continue
+        if m.direct:
+            return bool(m.assignment and m.assignment in state.assignments
+                        and state.assignments[m.assignment].interrupted)
+        mode = state.modes.get(m.id)
+        return bool(mode is not None and mode.status != "done"
+                    and any(aid in state.assignments and state.assignments[aid].interrupted
+                            for aid in mode.steps))
+    return False
+
+
 def pause_context(state: RunState, kind: str, message_id: Optional[str]) -> JsonDict:
     """What the page needs to explain a pause in its own language besides
     its record: how the run was started (a run that waits for the next
@@ -622,6 +688,8 @@ def pause_context(state: RunState, kind: str, message_id: Optional[str]) -> Json
     out: JsonDict = {}
     if kind == PauseKind.MESSAGE:
         out["started_with"] = started_with(state)
+        if _last_message_interrupted(state):
+            out["last_interrupted"] = True
     mode = state.modes.get(message_id or "")
     if mode is not None:
         out["mode"] = mode.mode
@@ -760,21 +828,33 @@ def state_json(state: RunState, started: Optional[str], driver: JsonDict, *,
             pending["split"] = {"parts": [dict(x) for x in mode.proposed or []],
                                 "say": mode.proposal_say}
     config = state.config or {}
+    end = None
+    if state.end is not None:
+        end = dict(state.end)
+        facts = end_checks(state)
+        if facts:
+            end["checks"] = facts
+    check_roles = [{"id": r["id"], "aliases": list(r.get("aliases") or [])}
+                   for r in config.get("roles") or [] if r.get("checks")]
+    review = (state.review_by if state.review_by is not None
+              else (True if state.review_required else None))
     return {
         "run_id": state.run_id, "status": state.status, "request": state.request,
         "workdir": state.workdir, "started": started, "ended_at": ended_at,
         "dispatch_run": state.config is not None,
         "dispatcher": config.get("dispatcher"),
         "members": [m["id"] for m in config.get("members", [])],
-        # For the message box's level choice; the server checks again.
+        # For the message box's level and role choices; the server checks again.
         "ceilings": {m["id"]: m["ceiling"] for m in config.get("members", [])},
         "levels": {k: list(v) for k, v in (levels or {}).items()},
+        "check_roles": check_roles,
+        "review": review,
         "plan": list(state.plan), "pending": pending,
         "open_questions": [q.id for q in state.open_questions()],
         # Replies the dispatcher kept in this run (the page's list of kept
         # replies is fetched again when this changes).
         "kept": len(state.kept),
-        "end": dict(state.end) if state.end else None,
+        "end": end,
         "running": [{"assignment": a.id, "member": a.member, "purpose": a.purpose}
                     for a in state.assignments.values() if a.status == "running"],
         "steps": list(state.operations),
@@ -782,8 +862,9 @@ def state_json(state: RunState, started: Optional[str], driver: JsonDict, *,
         "snapshots_removed": state.snapshots_removed is not None,
         "last_seq": state.last_seq, "driver": driver,
         "messages": [{"id": m.id, "seq": m.seq, "text": m.text, "to": m.to, "level": m.level,
-                      "mode": m.mode, "status": m.status, "assignment": m.assignment,
-                      "reason": m.reason, "members": list(m.members), "comparer": m.comparer,
+                      "role": m.role, "mode": m.mode, "status": m.status,
+                      "assignment": m.assignment, "reason": m.reason,
+                      "members": list(m.members), "comparer": m.comparer,
                       "split": m.split, "parts": [dict(x) for x in m.parts]}
                      for m in state.messages],
         "queue": message_queue(state),
@@ -839,6 +920,8 @@ def message_queue(state: RunState) -> List[JsonDict]:
         else:
             waits = {"kind": "next"}
         entry = {"id": m.id, "to": m.to, "level": m.level, "waits_for": waits}
+        if m.role:
+            entry["role"] = m.role
         if m.mode != "normal":
             entry.update({"mode": m.mode, "members": list(m.members)})
         out.append(entry)
@@ -958,7 +1041,9 @@ def cost_summary(state: RunState) -> Optional[JsonDict]:
 _LEVEL_RANK = {lv.value: lv.rank for lv in Level}
 _APPROVAL_RANK = {"off": 0, "first": 1, "every": 2}
 _GUARD_LIMITS = ("max_steps", "max_total_usd", "max_dispatcher_turns", "max_rejections_in_a_row",
-                 "identical_assignments", "max_attach_chars")
+                 "identical_assignments", "max_attach_chars",
+                 "dispatcher_timeout_seconds", "work_timeout_seconds",
+                 "max_dispatcher_turn_steps", "max_work_turn_steps")
 
 
 def _member_fields(m: Member) -> JsonDict:
@@ -1139,9 +1224,13 @@ class Service:
         # "wsl": the server runs in WSL, so the user's terminal is the
         # distribution's (the page's sign-in hints say how to open it).
         wsl = _in_wsl()
+        assets_ok = _assets_ok()
+        disk_version = _disk_version()
+        stale = (not assets_ok) or (disk_version is not None and disk_version != __version__)
         return {"version": __version__, "home": self.home, "settings_file": self.settings_file,
                 "runs_dir": self.runs_dir, "platform": sys.platform, "pid": os.getpid(),
-                "wsl": wsl, "distro": (os.environ.get("WSL_DISTRO_NAME") or None) if wsl else None}
+                "wsl": wsl, "distro": (os.environ.get("WSL_DISTRO_NAME") or None) if wsl else None,
+                "assets_ok": assets_ok, "disk_version": disk_version, "stale": stale}
 
     def _usable_levels(self, settings: Settings,
                        members: Sequence[Member]) -> Dict[str, List[str]]:
@@ -1204,9 +1293,14 @@ class Service:
                     "model": m.model, "effort": m.effort, "billing": m.billing.value,
                     "vendor": vendor, "vendor_source": source, "strengths": m.strengths}
                    for m, (vendor, source) in ((m, settings.vendor_of(m)) for m in settings.members)]
+        check_roles = [{"id": r.id, "aliases": list(r.aliases)}
+                       for r in settings.roles if r.checks]
+        has_review_role = any(r.id.strip().lower() == "review" and r.checks
+                              for r in settings.roles)
         return {"ok": True, "settings_file": self.settings_file,
                 "dispatcher": settings.dispatcher, "members": members,
-                "guards": settings.guards.to_json()}
+                "guards": settings.guards.to_json(),
+                "check_roles": check_roles, "has_review_role": has_review_role}
 
     def check(self, mode: str = "fresh") -> JsonDict:
         """Each member's tool: installed, signed in, levels, login hint
@@ -1948,6 +2042,13 @@ class Service:
         # The first message: "@name ..." starts the run as a direct
         # assignment of that member (DESIGN section 19); or it is a debate,
         # race or split.
+        raw_review = body.get("review")
+        if raw_review is not None and not isinstance(raw_review, (bool, str)):
+            raise ApiError(400, "\"review\" must be true, false or a member id", "bad_review")
+        try:
+            review = validate_review_request(config, raw_review)
+        except ProtocolError as exc:
+            raise ApiError(400, str(exc), "bad_review") from None
         mode_name, mode_args = _mode_args(body)
         direct = mode = None
         try:
@@ -1956,11 +2057,14 @@ class Service:
                     raise MessageError("Members, a comparer and parts go with a debate, race "
                                        "or split, not with a normal message.", "bad_request")
                 direct = direct_target(request, config, levels, member=_opt_str(body, "member"),
-                                       level=_opt_str(body, "level"))
+                                       level=_opt_str(body, "level"), role=_opt_str(body, "role"))
             else:
                 if _opt_str(body, "member") is not None:
                     raise MessageError(f"A {mode_name} takes its members from the ticks, not "
                                        "from @name; nothing was started.", "mode_with_name")
+                if _opt_str(body, "role") is not None:
+                    raise MessageError("A role only goes with a direct assignment (@name).",
+                                       "role_without_member")
                 # A run is started only in a repository (git init is part of
                 # the start); its snapshot problem, if any, refuses the race.
                 mode = mode_request(request, mode_name, config, levels,
@@ -1984,16 +2088,19 @@ class Service:
             "repo": in_repo, "settings": self.settings_file,
         }
         if direct is not None:  # unchanged for a request to the dispatcher
-            fingerprint_of["direct"] = [direct.member, direct.level.value]
+            fingerprint_of["direct"] = ([direct.member, direct.level.value, direct.role]
+                                        if direct.role else [direct.member, direct.level.value])
         if mode is not None:
             fingerprint_of["mode"] = mode.to_json()
+        if review is not None:
+            fingerprint_of["review"] = review
         fingerprint = hashlib.sha256(json.dumps(
             fingerprint_of, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
         return Prepared(request=request, project=project, settings=settings, config=config,
                         dispatcher_from_page=dispatcher is not None, in_repo=in_repo,
                         blocked_by=blocked_by, problem=problem, recorded=recorded, lines=lines,
                         escaped=escaped, usable=usable, record=record, fingerprint=fingerprint,
-                        direct=direct, mode=mode)
+                        direct=direct, mode=mode, review=review)
 
     def _build(self, settings: Settings, config: RunConfig) -> Mapping[str, Adapter]:
         if self.factory is not None:
@@ -2001,12 +2108,18 @@ class Service:
         return settings.build_adapters(config.members)
 
     def preview(self, body: JsonDict) -> JsonDict:
-        _fields(body, ("project", "request", "dispatcher", "member", "level") + MODE_FIELDS)
+        _fields(body, ("project", "request", "dispatcher", "member", "level", "role",
+                       "review") + MODE_FIELDS)
         p = self._prepare(body)
         return self._preview_json(p)
 
     def _preview_json(self, p: Prepared) -> JsonDict:
         can_start = p.problem is None and (p.in_repo or p.blocked_by is None)
+        direct_json = None
+        if p.direct is not None:
+            direct_json = {"member": p.direct.member, "level": p.direct.level.value}
+            if p.direct.role:
+                direct_json["role"] = p.direct.role
         return {
             "project": p.project,
             "request": {"recorded": p.recorded, "lines": p.lines, "escaped": p.escaped,
@@ -2020,9 +2133,9 @@ class Service:
             "git": {"repo": p.in_repo, "can_init": not p.in_repo and p.blocked_by is None,
                     "blocked_by": p.blocked_by, "problem": p.problem},
             "record": p.record,
-            "direct": (None if p.direct is None else
-                       {"member": p.direct.member, "level": p.direct.level.value}),
+            "direct": direct_json,
             "mode": None if p.mode is None else p.mode.to_json(),
+            "review": p.review,
             "can_start": can_start,
             "confirm": p.fingerprint,
         }
@@ -2033,8 +2146,8 @@ class Service:
         ignored). ``git init`` runs only when the body asks for it with
         ``"init_git": true``. The old name "git_init" is no longer read: it
         is an unknown field like any other."""
-        _fields(body, ("project", "request", "dispatcher", "member", "level", "init_git",
-                       "confirm") + MODE_FIELDS)
+        _fields(body, ("project", "request", "dispatcher", "member", "level", "role",
+                       "review", "init_git", "confirm") + MODE_FIELDS)
         self._open()
         if "confirm" in body and not isinstance(body["confirm"], (str, type(None))):
             raise ApiError(400, "\"confirm\" must be a string (it is not needed any more)",
@@ -2070,7 +2183,8 @@ class Service:
                                   record_runs=p.settings.project_record_runs,
                                   kept_limit=p.settings.project_record_kept,
                                   kept_chars=p.settings.project_record_kept_chars,
-                                  on_record=self.notify, direct=p.direct, mode=p.mode)
+                                  on_record=self.notify, direct=p.direct, mode=p.mode,
+                                  review=p.review)
         except EngineError as exc:  # checked again by the engine before anything is written
             raise ApiError(400, str(exc), "bad_message") from None
         run_id = engine.state.run_id
@@ -2254,10 +2368,11 @@ class Service:
     def message(self, run_id: str, body: JsonDict) -> JsonDict:
         """The message box (DESIGN section 19). Checked completely before
         anything is written; never interrupts a running step."""
-        _fields(body, ("text", "member", "level") + MODE_FIELDS)
+        _fields(body, ("text", "member", "level", "role") + MODE_FIELDS)
         text = _str(body, "text")
         member = _opt_str(body, "member")
         level = _opt_str(body, "level")
+        role = _opt_str(body, "role")
         mode, mode_args = _mode_args(body)
         h = self._here(run_id)
         with h.mutex:
@@ -2271,7 +2386,7 @@ class Service:
                 raise ApiError(409, f"Run {run_id} is being stopped; the message was not sent.",
                                "stopping")
             try:
-                msg = engine.send_message(text, member, level, mode, **mode_args)
+                msg = engine.send_message(text, member, level, mode, role=role, **mode_args)
             except MessageError as exc:
                 raise ApiError(400, str(exc), exc.code) from None
             except EngineError as exc:
@@ -2281,6 +2396,8 @@ class Service:
             else:
                 self.notify()
         out = {"ok": True, "message_id": msg.id, "to": msg.to, "level": msg.level}
+        if msg.role:
+            out["role"] = msg.role
         if msg.mode != "normal":
             out.update({"mode": msg.mode, "members": list(msg.members),
                         "comparer": msg.comparer, "split": msg.split})
@@ -2745,13 +2862,36 @@ class Handler(BaseHTTPRequestHandler):
         if method != "GET":
             raise ApiError(405, "Only GET is allowed here.", "method", allow="GET")
         name = "index.html" if path == "/" else path[1:]
-        if not _STATIC_NAME.match(name) or name not in os.listdir(WEB_DIR):
+        if not _STATIC_NAME.match(name):
+            raise ApiError(404, "Not found.", "not_found")
+        try:
+            names = os.listdir(WEB_DIR)
+        except OSError:
+            self._send_stale(name)
+            return
+        if name not in names:
+            if not _assets_ok():
+                self._send_stale(name)
+                return
             raise ApiError(404, "Not found.", "not_found")
         full = os.path.join(WEB_DIR, name)
-        with open(full, "rb") as f:
-            body = f.read()
+        try:
+            with open(full, "rb") as f:
+                body = f.read()
+        except OSError:
+            self._send_stale(name)
+            return
         self._headers(200, _CONTENT_TYPES[name.rsplit(".", 1)[1]], len(body), "no-cache")
         self.wfile.write(body)
+
+    def _send_stale(self, name: str) -> None:
+        if name == "index.html" or name.endswith(".html"):
+            self._headers(503, "text/html; charset=utf-8", len(_STALE_HTML), "no-store")
+            self.wfile.write(_STALE_HTML)
+        else:
+            body = _STALE_TEXT.encode("utf-8")
+            self._headers(503, "text/plain; charset=utf-8", len(body), "no-store")
+            self.wfile.write(body)
 
     def _api(self, method: str, host: str, path: str, query: str) -> None:
         parts = tuple(path.split("/")[2:])

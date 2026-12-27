@@ -60,11 +60,17 @@ from crewdesk.protocol import (  # noqa: E402
     UsageEvent,
 )
 
-# Levels each adapter has written (mapped) but does not declare yet. Empty
-# now: codex's mapped levels (read and run, LEVEL_SANDBOX) are
-# declared on Linux; on native Windows the adapter refuses every level
-# whatever this table says (no box).
-UNVERIFIED_LEVELS: Dict[str, Tuple[Level, ...]] = {}
+# Levels each adapter has written (mapped) but does not declare yet, per
+# (tool, platform_key()). On native Windows codex refuses every level whatever
+# this table says (no box).
+UNVERIFIED_LEVELS: Dict[Tuple[str, str], Tuple[Level, ...]] = {
+    ("agy", "darwin"): tuple(Level),
+    ("codex", "darwin"): (Level.READ, Level.RUN),
+}
+
+
+def unverified_levels(tool: str, platform: Optional[str] = None) -> Tuple[Level, ...]:
+    return UNVERIFIED_LEVELS.get((tool, platform_key(platform)), ())
 
 
 def unverified(factory: Callable[[], Adapter], levels) -> Callable[[], Adapter]:
@@ -135,8 +141,9 @@ class Smoke:
         factory, self.model, self.effort = TOOLS[tool]
         if model:
             self.model = model
-        if try_unverified and tool in UNVERIFIED_LEVELS:
-            factory = unverified(factory, UNVERIFIED_LEVELS[tool])
+        pending = unverified_levels(tool) if try_unverified else ()
+        if pending:
+            factory = unverified(factory, pending)
         self.adapter = factory()
         self.root = root
         self.keep = keep
@@ -380,13 +387,14 @@ def self_check() -> int:
         # its server for a model list.
         levels = [lv.value for lv in adapter.supported_levels()]
         line = f"{name}: {type(adapter).__name__}, declared here: {levels or 'none'}"
-        if name in UNVERIFIED_LEVELS:
-            trial = unverified(factory, UNVERIFIED_LEVELS[name])()
+        pending = unverified_levels(name)
+        if pending:
+            trial = unverified(factory, pending)()
             line += f"; --unverified: {[lv.value for lv in trial.supported_levels()]}"
         print(line + f"; model {model or 'none set (--model required)'}, effort {effort}")
-    if not UNVERIFIED_LEVELS:
-        print("--unverified: no adapter has levels written but not declared; the flag "
-              "changes nothing")
+    if not any(unverified_levels(name) for name in TOOLS):
+        print(f"--unverified: no adapter has levels written but not declared on {platform_key()}; "
+              "the flag changes nothing")
     return 0
 
 
@@ -405,7 +413,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "cheap model of the tool; codex has none)")
     parser.add_argument("--unverified", action="store_true",
                         help="also check levels the adapter has written but not declared "
-                             "(no adapter has any now)")
+                             "on this platform")
     parser.add_argument("--self-check", action="store_true",
                         help="build every adapter and print its declared levels; no tool is "
                              "run and nothing is sent")
@@ -417,9 +425,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if TOOLS[args.tool][1] is None and not args.model:
         parser.error(f"--model is required for --tool {args.tool}: no cheap model is set "
                      "(choose the model before the run)")
-    if args.unverified and args.tool not in UNVERIFIED_LEVELS:
-        print(f"--unverified: {args.tool} has no level written but not declared; only its "
-              "declared levels are checked")
+    if args.unverified and not unverified_levels(args.tool):
+        print(f"--unverified: {args.tool} has no level written but not declared on "
+              f"{platform_key()}; only its declared levels are checked")
     if os.environ.get("CREWDESK_REAL_SMOKE") != "1":
         print("Refusing to run: these tests use real subscriptions and API balance. "
               "Set CREWDESK_REAL_SMOKE=1 to run them.", file=sys.stderr)

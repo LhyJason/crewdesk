@@ -126,25 +126,33 @@ def agy_brief(turn: Turn) -> str:
     return OUTSIDE_READ_NOTE + "\n\n" + turn.brief
 
 
+def _workdir_forms(workdir: str) -> Tuple[str, ...]:
+    """``workdir`` and its resolved path when they differ (e.g. /tmp -> /private/tmp on macOS)."""
+    real = os.path.realpath(workdir)
+    return (workdir,) if real == workdir else (workdir, real)
+
+
 def level_settings(level: Level, workdir: str) -> Dict[str, object]:
-    protected = [f"write_file({os.path.join(workdir, name)})" for name in _PROTECTED_DIRS]
+    roots = _workdir_forms(workdir)
+    protected = [f"write_file({os.path.join(root, name)})"
+                 for root in roots for name in _PROTECTED_DIRS]
     # Reading .git is allowed, not denied and not left out: with no rule agy
     # asks first and a headless ask ends the turn; a deny rule makes the
     # terminal sandbox swap .git for an empty folder, so git commands fail.
     # The write deny on .git (in protected) still holds.
-    git_read = f"read_file({os.path.join(workdir, '.git')})"
+    git_reads = [f"read_file({os.path.join(root, '.git')})" for root in roots]
     allow: List[str] = []
     if level is Level.CHAT:
         deny = ["read_file(*)", "write_file(*)", "command(*)", *_URL_AND_MCP]
     elif level is Level.READ:
         deny = ["write_file(*)", "command(*)", *_URL_AND_MCP]
-        allow = [git_read]
+        allow = list(git_reads)
     elif level is Level.EDIT:
         deny = ["command(*)", *_URL_AND_MCP, *protected]
-        allow = [git_read]
+        allow = list(git_reads)
     else:
         deny = [*_URL_AND_MCP, *protected]
-        allow = [git_read]
+        allow = list(git_reads)
     settings: Dict[str, object] = {
         "agentMode": "accept-edits" if level >= Level.EDIT else "",
         "toolPermission": LEVEL_PERMISSION_MODE[level],
@@ -312,10 +320,13 @@ class AgyTranslator(Translator):
             return ()
         event = obj.get("event")
         if event == "init":
+            self.recognise()
             return self._init(obj)
         if event == "step_update" and isinstance(obj.get("step_update"), dict):
+            self.recognise()
             return self._step(obj["step_update"])
         if event == "result" and isinstance(obj.get("result"), dict):
+            self.recognise()
             return self._result(obj["result"])
         return ()
 

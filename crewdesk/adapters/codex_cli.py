@@ -121,6 +121,7 @@ from crewdesk.adapters.cli import (
     short,
 )
 from crewdesk.adapters.proc import looks_like_network_error
+from crewdesk.engine.log import scrub
 from crewdesk.protocol import (
     AgentEvent,
     ErrorCategory,
@@ -584,6 +585,31 @@ def level_config(level: Level, resumed: bool) -> List[str]:
     return out
 
 
+DARWIN_PERMISSION_PROFILE = "crewdesk"
+DARWIN_PERMISSIONS: Dict[Level, str] = {
+    Level.READ: (
+        '{extends=":read-only", filesystem={":root"="read", "/Users"="deny", '
+        '"/Volumes"="deny", ":workspace_roots"={"."="read"}}, network={enabled=false}}'
+    ),
+    Level.RUN: (
+        '{extends=":workspace", filesystem={":root"="read", "/Users"="deny", '
+        '"/Volumes"="deny", ":workspace_roots"={"."="write", ".git"="read", '
+        '".agents"="read", ".codex"="read", ".aws"="read"}}, network={enabled=false}}'
+    ),
+}
+
+
+def darwin_level_config(level: Level) -> List[str]:
+    """The ``-c key=value`` pairs for ``level`` on macOS, using Codex's own
+    Seatbelt permissions profile (``--sandbox`` and ``sandbox_mode`` are
+    omitted so they do not override ``default_permissions``)."""
+    return [
+        "-c", "approval_policy=" + _toml(APPROVAL_POLICY),
+        "-c", "default_permissions=" + _toml(DARWIN_PERMISSION_PROFILE),
+        "-c", f"permissions.{DARWIN_PERMISSION_PROFILE}={DARWIN_PERMISSIONS[level]}",
+    ]
+
+
 class CodexCliAdapter(CliAdapter):
     id = "codex-cli"
     executable = "codex"
@@ -751,13 +777,16 @@ class CodexCliAdapter(CliAdapter):
         return ModelList((), MODELS_NONE,
                          f"{live_why}; {problem}; write a model name in the settings file")
 
+    def _uses_darwin_seatbelt(self, platform: Optional[str] = None) -> bool:
+        return self.wrapper is None and platform_key(platform) == "darwin"
+
     def levels_for(self, platform: Optional[str] = None) -> Tuple[Level, ...]:
         key = platform_key(platform)
         levels = tuple(lv for lv in super().levels_for(platform) if lv in LEVEL_SANDBOX)
         if self.wrapper is None:
             if key == "win32":
                 return ()  # no box on native Windows: never declared there
-            if levels and key == platform_key() and box.find_bwrap() is None:
+            if key != "darwin" and levels and key == platform_key() and box.find_bwrap() is None:
                 return ()
         return levels
 
@@ -770,7 +799,10 @@ class CodexCliAdapter(CliAdapter):
                  "reply)"]
         if key == "win32":
             notes.append("no level on native Windows; use Linux or WSL")
-        elif super().levels_for(platform) and not self.levels_for(platform):
+        elif not super().levels_for(platform):
+            notes.append(f"no level of {self.display_name} has been verified on {key}; "
+                         "use Linux or WSL")
+        elif not self.levels_for(platform):
             notes.append("bubblewrap (bwrap) is required and was not found")
         notes += [
             "always runs inside the CrewDesk bubblewrap box; users' folders are hidden except "
@@ -805,7 +837,8 @@ class CodexCliAdapter(CliAdapter):
                               f"session id {turn.resume_session!r} looks like an option; refused")
         return None
 
-    def argv(self, turn: Turn, command: List[str]) -> List[str]:
+    def argv(self, turn: Turn, command: List[str], *,
+             platform: Optional[str] = None) -> List[str]:
         level = turn.level
         resumed = turn.resume_session is not None
         argv = list(command) + ["exec"]
@@ -813,9 +846,12 @@ class CodexCliAdapter(CliAdapter):
             argv.append("resume")
         argv += list(COMMON_FLAGS)
         argv += privacy_config()
-        if not resumed:
-            argv += ["--sandbox", LEVEL_SANDBOX[level]]
-        argv += level_config(level, resumed)
+        if self._uses_darwin_seatbelt(platform):
+            argv += darwin_level_config(level)
+        else:
+            if not resumed:
+                argv += ["--sandbox", LEVEL_SANDBOX[level]]
+            argv += level_config(level, resumed)
         if turn.model:
             argv += ["-m", turn.model]
         if turn.effort:
@@ -827,6 +863,8 @@ class CodexCliAdapter(CliAdapter):
 
     def launch(self, turn: Turn, command: List[str]) -> Launch:
         env = self.child_env()
+        if self._uses_darwin_seatbelt():
+            return Launch(argv=self.argv(turn, command), env=env, input_text=turn.brief)
         hidden = box.user_data_paths()
         command, program = box.prepare_program(command, hidden, env.get("PATH"))
         argv = self._box(self.argv(turn, command), turn, hidden, program)
@@ -947,19 +985,30 @@ class CodexTranslator(Translator):
         if not isinstance(obj, dict):
             return ()
         kind = obj.get("type")
+        if kind == "turn.started":
+            self.recognise()
+            return ()
         if kind == "thread.started":
+            self.recognise()
             return self._thread_started(obj)
         if kind in ("item.started", "item.updated", "item.completed"):
             item = obj.get("item")
+            if isinstance(item, dict) and item.get("type") in (
+                    "agent_message", "reasoning", "command_execution", "file_change",
+                    "mcp_tool_call", "web_search", "error", "todo_list"):
+                self.recognise()
             return self._item(kind, item) if isinstance(item, dict) else ()
         if kind == "turn.completed":
+            self.recognise()
             return self._turn_completed(obj)
         if kind == "turn.failed":
+            self.recognise()
             error = obj.get("error") if isinstance(obj.get("error"), dict) else {}
             message = str(error.get("message") or "no message")
             return [ErrorEvent(error_category(message),
                                "codex turn failed: " + short(message, 2000))]
         if kind == "error":
+            self.recognise()
             # Codex also reports errors it retries from; the turn's own end
             # (turn.failed, or finish below) decides.
             message = str(obj.get("message") or "no message")
@@ -989,9 +1038,20 @@ class CodexTranslator(Translator):
             command = short(item.get("command", ""))
             if kind == "item.started":
                 return [StepEvent(f"command {command}".strip())]
-            code = item.get("exit_code")
-            if done and (item.get("status") == "failed" or (isinstance(code, int) and code)):
-                return [StepEvent(f"command failed (exit {code}): {command}")]
+            if done:
+                raw_out = item.get("aggregated_output")
+                out_text = (short(scrub(raw_out))
+                            if isinstance(raw_out, str) and raw_out.strip() else "")
+                code = item.get("exit_code")
+                if item.get("status") == "failed" or (isinstance(code, int) and code):
+                    msg = f"command failed (exit {code}): {command}"
+                else:
+                    exit_part = f"exit {code}" if isinstance(code, int) else "done"
+                    msg = (f"command done ({exit_part}): {command}"
+                           if command else f"command done ({exit_part})")
+                if out_text:
+                    msg += f" — {out_text}"
+                return [StepEvent(msg)]
             return []
         if itype == "file_change" and done:
             return self._file_change(item)

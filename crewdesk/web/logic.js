@@ -798,9 +798,91 @@
   // Whether an answer card has the "note for the dispatcher" box: not while
   // a run started with "@name" (or a debate or race) waits for the next
   // message, where the only choice is to stop and the next message goes in
-  // the message box below.
+  // the message box below; and not for a guard or snapshot pause on the
+  // user's own direct "@name" assignment (which does not go through the
+  // dispatcher).
   function pauseHasNote(p) {
-    return !!p && p.kind !== "message";
+    if (!p || p.kind === "message") return false;
+    if (p.message && !p.mode) return false;
+    return true;
+  }
+
+  // -- Direction B UI helpers -------------------------------------------------
+
+  const THEMES = ["system", "dark", "light"];
+
+  function normalizeTheme(v) {
+    return v === "dark" || v === "light" ? v : "system";
+  }
+
+  function nextTheme(v) {
+    const cur = normalizeTheme(v);
+    if (cur === "system") return "dark";
+    if (cur === "dark") return "light";
+    return "system";
+  }
+
+  // Vendor-neutral avatar initials from display name (or id when empty).
+  function memberInitials(id, name) {
+    const s = (typeof name === "string" && name.trim()) ? name.trim() : String(id || "").trim();
+    if (!s) return "?";
+    if (/^[\u3400-\u9fff\uf900-\ufaff]/.test(s)) return Array.from(s)[0];
+    const chars = s.replace(/[^A-Za-z0-9]/g, "");
+    if (chars.length >= 2) return chars[0].toUpperCase() + chars[1].toLowerCase();
+    return Array.from(s)[0].toUpperCase();
+  }
+
+  // Deterministic neutral/muted avatar tone index (0..5) mapped to .av-tN in CSS.
+  function memberTone(id) {
+    const s = String(id || "");
+    let h = 0;
+    for (let i = 0; i < s.length; i++) h = ((h * 31) + s.charCodeAt(i)) >>> 0;
+    return h % 6;
+  }
+
+  // True when both requested and reported models are known and differ (case-insensitive).
+  function modelDiffers(asked, reported) {
+    if (typeof asked !== "string" || typeof reported !== "string") return false;
+    const a = asked.trim();
+    const r = reported.trim();
+    if (!a || !r) return false;
+    return a.toLowerCase() !== r.toLowerCase();
+  }
+
+  // True when a dispatcher decision record can merge into the immediately preceding
+  // dispatcher turn bubble (Direction B chat stream).
+  function canMergeDecision(lastDispatch, decision) {
+    return !!lastDispatch && !lastDispatch.hasDecision && !!decision && decision.kind === "decision";
+  }
+
+  // Localized explanation key + args for structured engine note records
+  // (snapshot, undo, snapshots_removed); null leaves the engine text as-is.
+  function noteExplain(v) {
+    if (!v || v.kind !== "note") return null;
+    if (v.note_kind === "snapshot") {
+      if (v.error) return ["note_snapshot_failed", [v.of || ""]];
+      if ((v.changes || 0) > 0) return ["note_snapshot_changes", [v.of || "", v.changes]];
+      return ["note_snapshot_clean", [v.of || ""]];
+    }
+    if (v.note_kind === "undo") {
+      if (v.error) return ["note_undo_failed", [v.undo_id || "", v.target || ""]];
+      if (v.purpose === "race_restore") return ["note_undo_race_restore", [v.target || "", v.message || ""]];
+      if (v.purpose === "race_pick") return ["note_undo_race_pick", [v.target || "", v.message || ""]];
+      if (v.mode === "alone") return ["note_undo_alone", [v.undo_id || "", v.target || ""]];
+      return ["note_undo_and_later", [v.undo_id || "", v.target || ""]];
+    }
+    if (v.note_kind === "snapshots_removed") {
+      return ["note_snapshots_removed", [v.count || 0]];
+    }
+    return null;
+  }
+
+  // Concise billing label for the Cost tab (Chinese: 订阅 / API; English: Subscription / API).
+  function costBillingText(billing, subLabel, apiLabel, lang) {
+    if (billing === "subscription") {
+      return lang === "zh" ? (subLabel || displayValue("subscription")) : displayValue("subscription");
+    }
+    return apiLabel || displayValue("api");
   }
 
   // Starting a run sends it at once (no review page before it); the one
@@ -1051,7 +1133,9 @@
     keptPreview, keptMarks, keptErrorKey, canKeep,
     pauseHasNote, needsGitInit, tokenFromHash, stopResult, runsAfterStop, LIMITS, limitCells, errorCategoryKey,
     memberTitle, adapterType, memberVendor, newMemberBilling, VALUE_SPELLING, displayValue, valueGlossKey,
-    fieldKey, labelRepeatsKey, loginState, loginHelp, signedOutTools, signedOutNames, loginNoticeKey, showLoginNotice };
+    fieldKey, labelRepeatsKey, loginState, loginHelp, signedOutTools, signedOutNames, loginNoticeKey, showLoginNotice,
+    THEMES, normalizeTheme, nextTheme, memberInitials, memberTone, modelDiffers, canMergeDecision,
+    noteExplain, costBillingText };
   if (typeof module === "object" && module && module.exports) module.exports = api;
   else root.CREWDESK_LOGIC = api;
 })(typeof window !== "undefined" ? window : globalThis);

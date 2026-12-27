@@ -51,7 +51,7 @@ def pyproject():
 
 class VersionTest(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(crewdesk.__version__, "0.1.1")
+        self.assertEqual(crewdesk.__version__, "0.1.2")
 
     def test_version_option(self):
         out = io.StringIO()
@@ -64,7 +64,7 @@ class VersionTest(unittest.TestCase):
         done = subprocess.run([sys.executable, "-m", "crewdesk", "--version"], cwd=ROOT,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.decode().strip(), "crewdesk 0.1.1")
+        self.assertEqual(done.stdout.decode().strip(), "crewdesk 0.1.2")
 
     def test_main_works_as_an_entry_point(self):
         # A console script calls main() with no arguments.
@@ -657,6 +657,70 @@ class LauncherProbeTest(unittest.TestCase):
         self.assertNotIn(good_token, closed_res.get("ERR", ""), closed_res)
 
 
+class LauncherUpgradeAndFocusTest(unittest.TestCase):
+    """The launcher checks /api/session for stale/mismatched servers and uses
+    dedicated browser profiles with window-focusing helpers."""
+
+    def setUp(self):
+        self.text = read_bytes(LAUNCHER).decode("utf-8-sig")
+
+    def test_launcher_version_matches_package_version(self):
+        match = re.search(r'^\$LauncherVersion\s*=\s*"([^"]+)"', self.text, re.M)
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(1), crewdesk.__version__)
+
+    def test_powershell_stale_message_profile_dir_and_focus_helper(self):
+        found = powershell_for_tests()
+        if found is None:
+            self.skipTest("no Windows PowerShell here")
+        exe, windows_path = found
+        lines = [
+            "$ErrorActionPreference = 'Stop'",
+            f'$LauncherVersion = "{crewdesk.__version__}"',
+            "$Port = 8787",
+            '$AppDir = "C:\\Users\\Test\\AppData\\Local\\crewdesk"',
+            "$errors = $null",
+            "$ast = [System.Management.Automation.Language.Parser]::ParseFile("
+            f"{shortcut.ps_quote(windows_path(LAUNCHER))}, [ref]$null, [ref]$errors)",
+            "foreach ($f in $ast.FindAll({ param($n) $n -is "
+            "[System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {",
+            "    if ($f.Name -in @('Get-StaleServerMessage', 'Get-BrowserProfileDir', "
+            "'Focus-ExistingWindow')) { Invoke-Expression $f.Extent.Text }",
+            "}",
+            "'PROFILE_8787=' + (Get-BrowserProfileDir 'chrome')",
+            "$Port = 8799",
+            "'PROFILE_8799=' + (Get-BrowserProfileDir 'edge')",
+            "$Port = 8787",
+            "'OK_MSG=' + (Get-StaleServerMessage ([pscustomobject]@{version=$LauncherVersion; assets_ok=$true; stale=$false}))",
+            "'ASSETS_MSG=' + ((Get-StaleServerMessage ([pscustomobject]@{version=$LauncherVersion; assets_ok=$false; stale=$true})) -replace \"`r?`n\", ' ')",
+            "'STALE_MSG=' + ((Get-StaleServerMessage ([pscustomobject]@{version=$LauncherVersion; assets_ok=$true; stale=$true})) -replace \"`r?`n\", ' ')",
+            "'VER_MSG=' + ((Get-StaleServerMessage ([pscustomobject]@{version='9.9.9'; assets_ok=$true; stale=$false})) -replace \"`r?`n\", ' ')",
+            "'FOCUS_MISS=' + (Focus-ExistingWindow 'chrome' 'C:\\no-such-crewdesk-profile-dir-xyz')",
+        ]
+        encoded = base64.b64encode("\n".join(lines).encode("utf-16-le")).decode("ascii")
+        done = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=120,
+                              cwd="/mnt/c" if os.path.isdir("/mnt/c") else None)
+        output = done.stdout.decode("utf-8", "replace")
+        self.assertEqual(done.returncode, 0, output + done.stderr.decode("utf-8", "replace"))
+        result = {}
+        for line in output.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                result[k.strip()] = v.strip()
+        self.assertEqual(result.get("PROFILE_8787"),
+                         r"C:\Users\Test\AppData\Local\crewdesk\browser-profile\chrome")
+        self.assertEqual(result.get("PROFILE_8799"),
+                         r"C:\Users\Test\AppData\Local\crewdesk\browser-profile\edge-8799")
+        self.assertEqual(result.get("OK_MSG"), "")
+        self.assertIn("Stop CrewDesk", result.get("ASSETS_MSG", ""))
+        self.assertIn("Stop CrewDesk", result.get("STALE_MSG", ""))
+        self.assertIn("9.9.9", result.get("VER_MSG", ""))
+        self.assertIn(crewdesk.__version__, result.get("VER_MSG", ""))
+        self.assertEqual(result.get("FOCUS_MISS"), "False")
+
+
 FAKE_CREWDESK = """\
 #!{python}
 import hashlib, os, sys, time
@@ -673,7 +737,8 @@ if os.environ.get("FAKE_STAY"):
 """
 
 
-@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "the WSL half runs in bash")
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("bash"),
+                     "the WSL half runs in Linux bash (/proc)")
 class WslScriptTest(TempDirTestCase):
     """crewdesk-wsl.sh, with a fake crewdesk command."""
 

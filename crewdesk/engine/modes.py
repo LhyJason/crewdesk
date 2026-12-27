@@ -347,7 +347,8 @@ class ModesMixin:
             brief = lambda: split_prompt(config, self.state, self.records,  # noqa: E731
                                          self.ctx.levels, mode)
         turn = Turn(member=member.id, brief="(written when the turn starts)", level=level,
-                    workdir=self.workdir, role="dispatcher", model=model, effort=effort)
+                    workdir=self.workdir, role="dispatcher", model=model, effort=effort,
+                    timeout_seconds=config.guards.dispatcher_timeout_seconds)
         result = self.executor.run_assignment(member, turn, source=Source.ENGINE,
                                               purpose="dispatch", message=mode.message,
                                               step=step, brief=brief)

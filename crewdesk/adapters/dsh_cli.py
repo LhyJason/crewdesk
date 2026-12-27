@@ -57,6 +57,7 @@ from crewdesk.adapters.cli import (
     run_quiet,
     short,
 )
+from crewdesk.engine.log import scrub
 from crewdesk.protocol import (
     AgentEvent,
     ErrorCategory,
@@ -292,6 +293,11 @@ class DshTranslator(Translator):
         super().__init__(turn)
         self.calls: Dict[str, Tuple[str, Dict[str, object]]] = {}
         self.session_sent = False
+        self.tool_calls = 0
+        self.last_tool: Optional[str] = None
+        self.last_status: Optional[str] = None
+        self.last_error: Optional[str] = None
+        self.text_chars = 0
 
     def feed(self, line: str) -> Iterable[AgentEvent]:
         try:
@@ -301,6 +307,9 @@ class DshTranslator(Translator):
         if not isinstance(obj, dict):
             return ()
         kind = obj.get("type")
+        if kind in ("session", "text", "tool_call", "tool_result", "status", "thinking", "final",
+                    "error"):
+            self.recognise()
         if kind == "session":
             sid = obj.get("sessionId")
             if isinstance(sid, str) and sid and not self.session_sent:
@@ -313,27 +322,34 @@ class DshTranslator(Translator):
                 return [SessionEvent(sid), ModelEvent(None), StepEvent(text)]
             return ()
         if kind == "text" and isinstance(obj.get("text"), str):
+            self.text_chars += len(obj["text"])
             return [TextEvent(obj["text"])]
         if kind == "tool_call":
             name = str(obj.get("tool", "?"))
             args = obj.get("input") if isinstance(obj.get("input"), dict) else {}
             self.calls[str(obj.get("callId"))] = (name, args)
-            return [StepEvent(f"{name} {self._describe(args)}".strip())]
+            desc = f"{name} {self._describe(args)}".strip()
+            self.tool_calls += 1
+            self.last_tool = desc
+            return [StepEvent(desc)]
         if kind == "tool_result":
             return self._tool_result(obj)
-        if kind == "status" and obj.get("phase") == "step_end":
-            usage = obj.get("usage")
-            if isinstance(usage, dict):
-                # cacheWriteTokens is not used: whether inputTokens counts it
-                # is not known, so the total could not be kept right.
-                read = usage.get("cacheReadTokens")
-                return [UsageEvent(int(usage.get("inputTokens") or 0)
-                                   + int(usage.get("cacheReadTokens") or 0),
-                                   int(usage.get("outputTokens") or 0),
-                                   cache_read_tokens=None if read is None else int(read))]
+        if kind == "status":
+            self.last_status = str(obj.get("phase") or obj.get("status") or "status")
+            if obj.get("phase") == "step_end":
+                usage = obj.get("usage")
+                if isinstance(usage, dict):
+                    # cacheWriteTokens is not used: whether inputTokens counts it
+                    # is not known, so the total could not be kept right.
+                    read = usage.get("cacheReadTokens")
+                    return [UsageEvent(int(usage.get("inputTokens") or 0)
+                                       + int(usage.get("cacheReadTokens") or 0),
+                                       int(usage.get("outputTokens") or 0),
+                                       cache_read_tokens=None if read is None else int(read))]
             return ()
         if kind == "final":
-            reason = obj.get("reason") if isinstance(obj.get("reason"), dict) else {}
+            raw_reason = obj.get("reason")
+            reason = raw_reason if isinstance(raw_reason, dict) else {}
             text = obj.get("text") if isinstance(obj.get("text"), str) else ""
             if reason.get("kind") == "completed":
                 return [FinalEvent(text)]
@@ -341,12 +357,45 @@ class DshTranslator(Translator):
             message = str(error.get("message") or reason.get("kind") or "no reason")
             if error.get("code"):
                 message += f" ({error['code']})"
+            if not error.get("message") or not reason.get("kind"):
+                diag = self._final_diag(obj, raw_reason, text)
+                if diag:
+                    message += f" [{diag}]"
             return [ErrorEvent(_category(error.get("status"), message),
-                               "dsh turn ended: " + short(message, 2000))]
+                               "dsh turn ended: " + short(scrub(message), 2000))]
         if kind == "error":
             message = str(obj.get("message") or "dsh reported an error")
-            return [ErrorEvent(classify_error(message), short(message, 2000))]
+            self.last_error = short(scrub(message), 160)
+            return [ErrorEvent(classify_error(message), short(scrub(message), 2000))]
         return ()
+
+    def _final_diag(self, obj: dict, raw_reason: object, text: str) -> str:
+        parts: List[str] = []
+        if raw_reason is not None and (not isinstance(raw_reason, dict) or raw_reason):
+            try:
+                encoded = json.dumps(raw_reason, ensure_ascii=False, sort_keys=True)
+            except (TypeError, ValueError):
+                encoded = str(raw_reason)
+            parts.append("reason=" + short(scrub(encoded), 200))
+        extra_keys = sorted(k for k in obj if k not in ("type", "text", "reason"))
+        if extra_keys:
+            extras = []
+            for k in extra_keys:
+                v = obj[k]
+                if isinstance(v, (str, int, float, bool)) or v is None:
+                    extras.append(f"{k}={short(scrub(str(v)), 40)}")
+                else:
+                    extras.append(k)
+            parts.append("keys=" + ",".join(extras))
+        parts.append(f"tool_calls={self.tool_calls}")
+        if self.last_tool:
+            parts.append("last_tool=" + short(scrub(self.last_tool), 80))
+        if self.last_status:
+            parts.append("last_status=" + short(scrub(self.last_status), 40))
+        if self.last_error:
+            parts.append("last_error=" + self.last_error)
+        parts.append(f"text_len={len(text) if text else self.text_chars}")
+        return "; ".join(parts)
 
     def _describe(self, args: Dict[str, object]) -> str:
         for key in ("file_path", "path", "pattern", "command", "query", "url"):
