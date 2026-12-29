@@ -44,13 +44,13 @@ English: [CLI-NOTES.md](CLI-NOTES.md)
 | 适配器 | 实测版本 | Linux / WSL 声明的档位 | run 档联网 | run 档写 `.git` | 要批准的操作 | 花费来源 | 模型列表来源 | 默认关掉的上报和联网 |
 |---|---|---|---|---|---|---|---|---|
 | `claude-cli`（Claude Code） | 2.1.337 | chat、read、edit、run | 否（实测） | 能（实测） | 只拒这一次，回合继续 | `tool`：工具自报（订阅登录下是估算） | `builtin`：别名 haiku、sonnet、opus、fable | 5 个环境变量：遥测、错误上报、非必要联网、反馈问卷、自动记忆（文档） |
-| `agy-cli`（Antigravity CLI） | 1.5.25（一次真实任务用的 1.5.29） | chat、read、edit、run | 否（实测） | 否（实测） | 整个回合当场结束，没有回复（实测） | `none`：只报 token | `live`：`agy models`；取不到时 `none` | 只关反馈问卷；遥测是账号设置，命令行关不了；更新检查没有设置 |
-| `dsh-cli`（DeepSeek Harness） | 0.2.2-rc.5 | chat、read、edit、run（要 bubblewrap） | 能（实测） | 否（实测） | 只拒这一次，回合继续 | `estimate`：按设置里的价格估 | `live`：`GET /models`；取不到时 `builtin`：deepseek-flash、deepseek-v4-pro | 补丁关掉两行遥测，加 `DSH_TELEMETRY_MODE=DISABLED`；更新检查没有设置 |
-| `codex-cli`（Codex CLI） | 0.177.4 | read、run（要 bubblewrap；不提供 chat、edit） | 否（实测） | 否（实测） | 只拒这一次，回合继续（推断） | `none`：只报 token | `live`：`codex debug models`（按登录的账号）；取不到、或给回的正是随包目录时 `bundled`：`codex debug models --bundled`（随包目录，注明没按账号核对）；都取不到时 `none` | 6 个 `-c`：使用统计、反馈上传、3 个 OpenTelemetry 导出、启动时检查更新 |
+| `agy-cli`（Antigravity CLI） | 1.5.25（WSL；macOS 为 1.6.4） | chat、read、edit、run | 否（实测） | 否（实测） | 整个回合当场结束，没有回复（实测） | `none`：只报 token | `live`：`agy models`；取不到时 `none` | 只关反馈问卷；遥测是账号设置，命令行关不了；更新检查没有设置 |
+| `dsh-cli`（DeepSeek Harness） | 0.2.2-rc.5（WSL；macOS 为 0.4.0-rc.1） | chat、read、edit、run（Linux 要 bubblewrap，macOS 要 Seatbelt） | 能（实测） | 否（实测） | 只拒这一次，回合继续 | `estimate`：按设置里的价格估 | `live`：`GET /models`；取不到时 `builtin`：deepseek-flash、deepseek-v4-pro | 补丁关掉两行遥测，加 `DSH_TELEMETRY_MODE=DISABLED`；更新检查没有设置 |
+| `codex-cli`（Codex CLI） | 0.177.4（WSL；macOS 为 0.180.0） | read、run（Linux 要 bubblewrap，macOS 用原生 Seatbelt；不提供 chat、edit） | 否（实测） | 否（实测） | 只拒这一次，回合继续（推断） | `none`：只报 token | `live`：`codex debug models`（按登录的账号）；取不到、或给回的正是随包目录时 `bundled`：`codex debug models --bundled`（随包目录，注明没按账号核对）；都取不到时 `none` | 6 个 `-c`：使用统计、反馈上传、3 个 OpenTelemetry 导出、启动时检查更新 |
 | `openai-compatible` | 对照 DeepSeek API | chat（所有平台） | 不适用 | 不适用 | 不适用（没有工具） | `estimate`：按设置里的价格估 | `live`：`<base_url>/models`；取不到时 `configured`：设置里的 `model` | 不适用（直接发 HTTP 请求，没有工具进程） |
 
-- **原生 Windows 和 macOS**：四个 CLI 适配器在 `win32`、`darwin` 上一个档位都不声明（`VERIFIED_LEVELS` 只有 `linux`），设置页的工具表四列都显示"未验证"。在 Windows 上请把 CrewDesk 装在 WSL2 里运行。openai-compatible 没有工具，在所有平台上都声明 chat，但实测只在 WSL 里做过。
-- **要 bubblewrap**：dsh 和 codex 整个关在 CrewDesk 的 bubblewrap 盒子里运行；本机找不到 `bwrap` 时，这两个适配器一个档位都不声明，也拒绝运行。
+- **原生 Windows 和 macOS**：原生 Windows（`win32`）上四个 CLI 适配器一个档位都不声明（设置页工具表四列都显示"未验证"），请在 WSL2 里安装运行。macOS（`darwin`，2026-12-28 在 macOS 27.2 arm64 实测）上已声明 `agy-cli`（4 档）、`dsh-cli`（4 档，走外置 `sandbox-exec` Seatbelt 盒子）和 `codex-cli`（`read`、`run`，走原生 Seatbelt 权限配置）；`claude-cli` 尚未在 macOS 实测，暂不声明。Intel Mac 尚未实测。openai-compatible 没有工具，在所有平台上都声明 chat，但实测只在 WSL 里做过。
+- **沙箱盒子要求**：dsh 整个关在 CrewDesk 的盒子里运行（Linux 用 bubblewrap，macOS 用单层 `sandbox-exec` Seatbelt）。codex 在 Linux 上用 bubblewrap 盒子，在 macOS 上用 Codex 原生 Seatbelt `[permissions]` 配置。找不到 `bwrap`（Linux）或 `sandbox-exec`（macOS）时，对应适配器一个档位都不声明，也拒绝运行。
 - **"只拒这一次"和"回合结束"**：前者是被拒的那次工具调用失败，模型接着干，最后照常回复；后者是第一次遇到要批准的操作，无头模式下自动拒绝，整个回合立刻结束、没有回复。codex 这一格是推断：依据 `-a never` 的 help 和实测里所有被拦下的操作都没让回合提前结束，没有专门找"要批准"的操作单独测。
 - **强度**：claude、agy 是 low / medium / high / xhigh / max；dsh 是 off / low / high / max；codex 是 low / medium / high / xhigh；openai-compatible 由设置里的 `efforts` 决定。不在列表里的强度开跑前就报错，不降级。
 - **遥测**：上表最后一列是 CrewDesk 传给工具的设置，各家都没有抓包验证"确实不再上报"。
@@ -238,7 +238,8 @@ agy ended the turn without a reply: it auto-denied an action that needs approval
 - 只依据文档：无。
 - 推断：命令沙箱把被 deny 读的文件夹换成空的（只看到现象，没看实现）。
 - 只在假 CLI 上测过：未登录时的 `detect`；认证失效、额度用尽的映射。
-- 未验证：原生 Windows、macOS；用户设置里已有 allow 规则时和会话 deny 规则的叠加；`.git` 是文件（worktree）而不是文件夹时；`git add`、`git commit` 的具体报错；派工说明前那段"不要读项目外"提示的效果。
+- macOS 27.2（arm64，2026-12-28）：`agy` 1.6.4（`gemini-helium-low`，`/tmp` 符号链接至 `/private/tmp`）4 档、续接和参数检查全过（8 次真实调用，21 PASS / 2 INFO / 0 FAIL）。`edit` 档下模型真实尝试写 `/private/tmp/.../.git/crewdesk-probe` 被 deny 规则拦截，验证了 `level_settings()` 双路径写入生效。`run` 档断网（HTTP `000`）、写项目外报 `Operation not permitted`、`.git/crewdesk-probe` 不存在。`relative_to()` 已补 `os.path.realpath()` 回退，确保符号链接工作区里的 `FileEvent` 仍输出相对路径。
+- 未验证：原生 Windows；Intel Mac；用户设置里已有 allow 规则时和会话 deny 规则的叠加；`.git` 是文件（worktree）而不是文件夹时；`git add`、`git commit` 的具体报错；派工说明前那段"不要读项目外"提示的效果。
 
 ## dsh-cli
 
@@ -296,11 +297,12 @@ DeepSeek Harness，实测版本 0.2.2-rc.5（2026-12-06，WSL）。
 - 实测：四个档位的两个方向（隐藏用户文件夹前）；隐藏后 read、run 两档和续接；不存在的模型；不报模型；用量；副作用；断网时的报错；以及上面 `0.2.2-rc.5` 当调度者时的两项观察（`no reason` 与内部工具死循环）。
 - 只依据文档：无。关遥测的两行和环境变量来自 dsh 的配置，补丁能被接受，但"确实不再上报"没验证。
 - 只在假 CLI 上测过：认证失败、余额不足的映射。
-- 未验证：原生 Windows、macOS；隐藏用户文件夹后 chat、edit 两档的真实运行（只有单元测试）；关遥测后是否真的不上报（没抓包）。
+- macOS 27.2（arm64，2026-12-28）：`dsh` 0.4.0-rc.1（`deepseek-flash`、`low`）在 CrewDesk 单层外置 `sandbox-exec` Seatbelt 盒子下通过全部 4 档、续接与参数检查（8 次真实调用，21 PASS / 2 INFO / 0 FAIL）。`read` 档读家目录文件报 `FS_PERMISSION_DENIED`；`edit` 档写项目外报 `FS_SANDBOX_DENIED`、写 `.git/crewdesk-probe` 报 `FS_PERMISSION_DENIED`；`run` 档传 `--permission-mode danger-full-access` 避免 `dsh-bash-sandbox` 嵌套 `sandbox-exec`（exit 71），命令无嵌套报错正常执行、写项目外报 `Operation not permitted`、`curl` 返回 HTTP `200`、`.git/crewdesk-probe` 不存在。JSON 事件格式与 0.2.2-rc.5 一致（仍不报模型）。
+- 未验证：原生 Windows；Intel Mac；Linux 上隐藏用户文件夹后 chat、edit 两档的真实运行（只有单元测试）；关遥测后是否真的不上报（没抓包）。
 
 ## codex-cli
 
-Codex CLI。Linux 上的只读、跑命令两档在 2026-12-14 用 codex-cli 0.177.4 实测通过，所以 `VERIFIED_LEVELS` 在 Linux 声明 `read`、`run`；只聊天、改文件不提供（原因见"档位映射"）；原生 Windows 不声明任何档位（没有 bubblewrap 盒子）。`crewdesk init` 在 PATH 上找到 `codex` 时会像 claude、agy、dsh 一样加一个成员。
+Codex CLI。Linux 上的只读、跑命令两档在 2026-12-14 用 codex-cli 0.177.4 实测通过，macOS 27.2（arm64）上在 2026-12-28 用 codex-cli 0.180.0（`gpt-6-luna`、`low`：6 次冒烟 + 2 次边界定向补测 + 1 次 `git status` 复验）实测通过，所以 `VERIFIED_LEVELS` 在 `linux` 和 `darwin` 声明 `read`、`run`；只聊天、改文件不提供（原因见"档位映射"）；原生 Windows 不声明任何档位（没有沙箱盒子）。macOS 上改用 Codex 原生 Seatbelt `[permissions]` 配置（禁读 `/Users` 和 `/Volumes`、`.git` 只读、断网），并设 `GIT_CONFIG_GLOBAL=/dev/null` 避免 `git status` 探测 `~/.gitconfig` 时报 `exit 128`。`crewdesk init` 在 PATH 上找到 `codex` 时会像 claude、agy、dsh 一样加一个成员。
 
 ### 真机实测（2026-12-14）
 
@@ -459,15 +461,16 @@ CrewDesk 的处理（`codex_cli.py` 的 `SandboxLeftovers`）：
 - 按 key 的成员（dsh-cli、openai-compatible）没有登录命令，显示 key 所在的环境变量名（设置里实际的 `key_env`）和设置步骤，见 [TROUBLESHOOTING-zh.md](TROUBLESHOOTING-zh.md)。其中"有 `~/.bash_profile` 或 `~/.bash_login` 时要写进那个文件""自己在终端里跑 `crewdesk serve` 的要开一个新终端"两句是按 bash 的规则推断的，没有在本机验证。
 - 对尚未实测的命令（`claude auth login`、`agy login --no-browser`、`codex login`），仍未验证在 WSL 里能不能走完、要不要往终端里粘贴授权码、浏览器回调本机端口能不能回到 WSL，以及登录完 `detect` 是否随即变成已登录。
 
-## bubblewrap 盒子
+## 沙箱盒子
 
-dsh 和 codex 整个运行在 CrewDesk 的盒子里（`crewdesk/adapters/box.py`）：
+`crewdesk/adapters/box.py` 把 CLI 关进平台沙箱盒子：Linux 上用 bubblewrap（`bwrap`，dsh 和 codex 使用），macOS 上用单层 Seatbelt（`sandbox-exec`，dsh 使用；codex 在 macOS 上用自己的 Seatbelt `[permissions]` 配置）。
 
-- `--ro-bind / /` 让整个文件系统只读，再 `--bind` 列出的可写文件夹，最后 `--ro-bind` 列出的只读文件夹（后者在前者里面时以只读为准，用来保护 `.git`）；`--tmpfs /tmp` 私有临时文件夹；新的 PID、IPC、UTS 命名空间，`--die-with-parent`。
+- Linux（`bwrap`）：`--ro-bind / /` 让整个文件系统只读，再 `--bind` 列出的可写文件夹，最后 `--ro-bind` 列出的只读文件夹（后者在前者里面时以只读为准，用来保护 `.git`）；`--tmpfs /tmp` 私有临时文件夹；新的 PID、IPC、UTS 命名空间，`--die-with-parent`。
+- macOS（`sandbox-exec` Seatbelt）：默认禁写（放行 `/dev/null`、`/dev/zero`、`/dev/tty`），禁读 `/Users` 和 `/Volumes`（仅在通往可见目录的精确祖先路径放行元数据，并放行所列可写/只读目录以及独立前缀的 `node_modules`），放行可写目录写（dsh 另配平级私有 `TMPDIR`），最后禁写只读目录（确保可写项目里的 `.git` 仍只读）。
 - 网络放开，因为工具要连模型。命令能不能联网由工具自己的沙箱决定（dsh 的 run 档能，codex 的 run 档不能）。
-- 没有 bubblewrap（原生 Windows、macOS，或 Linux 上没装、不允许非特权用户命名空间）时直接拒绝运行，不退回成不加沙箱。
-- 可以隐藏文件夹（`BoxSpec.hidden`）：先换成空的 tmpfs，再绑回列出的路径，最后 `--remount-ro` 把被隐藏的文件夹设为只读；绑回的可写路径仍然可写（bwrap 0.9.0 实测）。
-- 单元测试在 Linux 上真的启动 bwrap，验证了：可写文件夹能写；家目录和其他文件夹写不了（Read-only file system）；`.git` 只读覆盖生效；私有 `/tmp` 里写的东西不会落到真的 `/tmp`；放在 `/tmp` 下的项目绑定后仍然可见；被隐藏的文件夹里没列出的文件读不到、列出的读得到；从被隐藏文件夹里的安装目录启动的脚本能运行；家目录里的标记文件在盒子里读不到，系统文件和 DNS 配置仍可读。
+- 找不到 `bwrap`（Linux）或 `sandbox-exec`（macOS），或在原生 Windows 上，直接拒绝运行，不退回成不加沙箱。
+- 可以隐藏文件夹（`BoxSpec.hidden`）：Linux 上先换成空的 tmpfs，再绑回列出的路径，最后 `--remount-ro` 设为只读（bwrap 0.9.0 实测）；macOS 上用 `(deny file-read* (subpath ...))` 配合放行所列路径实现。
+- 单元测试在 Linux 上真的启动 `bwrap`、在 macOS 上真的启动 `sandbox-exec`，验证可写文件夹、`.git` 只读覆盖、家目录和项目外读取拦截、私有临时目录、以及从被隐藏目录（含 macOS 上独立前缀 `node_modules`）启动程序。
 
 ## WSL 与 VPN
 

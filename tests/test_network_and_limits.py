@@ -378,7 +378,7 @@ class ModelsLimitsTest(ServerTestCase):
         self.assertEqual((entry["models_source"], entry["models_reason"]), ("live", ""))
         self.assertEqual(entry["efforts"], list(CodexCliAdapter.EFFORTS))
         self.assertEqual(entry["levels"],
-                         ["read", "run"] if platform_key() == "linux" else [])
+                         ["read", "run"] if platform_key() in ("linux", "darwin") else [])
         # The account's list fails: the bundled catalog, marked as such.
         # (A fresh adapter, as the real server builds one per ask; the old one
         # keeps its list for an hour.)

@@ -101,6 +101,20 @@ _WRITE_TOOLS = frozenset({"write", "edit", "apply_patch", "multi_edit"})
 Wrapper = Callable[[List[str], "box.BoxSpec"], List[str]]
 
 
+def permission_preset(level: Level, platform: Optional[str] = None) -> str:
+    """The ``--permission-mode`` preset passed to ``dsh headless``.
+
+    On macOS, CrewDesk wraps the entire ``dsh`` process in a single outer
+    Seatbelt (``sandbox-exec``) box. At ``run``, passing ``danger-full-access``
+    tells ``dsh-bash-sandbox`` not to spawn a nested ``sandbox-exec`` (which
+    macOS rejects with exit 71), while CrewDesk's outer Seatbelt box still
+    kernel-enforces every boundary.
+    """
+    if platform_key(platform) == "darwin" and level is Level.RUN:
+        return "danger-full-access"
+    return LEVEL_PRESET[level]
+
+
 def level_patch(level: Level, model: Optional[str], effort: Optional[str]) -> List[dict]:
     rows: List[dict] = [{"id": row, "disabled": True} for row in _TELEMETRY_ROWS]
     if model or effort:
@@ -123,7 +137,10 @@ class DshCliAdapter(CliAdapter):
     id = "dsh-cli"
     executable = "dsh"
     display_name = "DeepSeek Harness"
-    VERIFIED_LEVELS = {"linux": (Level.CHAT, Level.READ, Level.EDIT, Level.RUN)}
+    VERIFIED_LEVELS = {
+        "linux": (Level.CHAT, Level.READ, Level.EDIT, Level.RUN),
+        "darwin": (Level.CHAT, Level.READ, Level.EDIT, Level.RUN),
+    }
     EFFORTS = ("off", "low", "high", "max")
     # docs/CLI-NOTES-zh.md (measured on 0.2.2-rc.5): at the run level curl
     # got 200 (network open) and commands could not write .git (read-only
@@ -196,25 +213,39 @@ class DshCliAdapter(CliAdapter):
     def levels_for(self, platform: Optional[str] = None) -> Tuple[Level, ...]:
         levels = super().levels_for(platform)
         if levels and self.wrapper is None and platform_key(platform) == platform_key():
-            if box.find_bwrap() is None:
+            if box.find_box(platform) is None:
                 return ()
         return levels
 
     def notes(self, platform: Optional[str] = None) -> Tuple[str, ...]:
         notes = list(self.platform_notes(platform))
         if super().levels_for(platform):
-            if not self.levels_for(platform):
-                notes.append("bubblewrap (bwrap) is required and was not found")
-            notes += [
-                "always runs inside the CrewDesk bubblewrap box; the project's .git is "
-                "read-only at every level",
-                "run: commands can reach the network (dsh's command sandbox and the box "
-                "leave it open); the Claude Code and Antigravity run levels block it",
-                "every level: users' folders (home, /mnt, /media, /run/user) are hidden in "
-                "the box except the project, dsh's state folder and program files; system "
-                "folders and world-readable files elsewhere stay readable",
-                "usage is reported in tokens; dsh does not report cost",
-            ]
+            if platform_key(platform) == "darwin":
+                if not self.levels_for(platform):
+                    notes.append("sandbox-exec is required and was not found")
+                notes += [
+                    "always runs inside the CrewDesk Seatbelt (sandbox-exec) box; the project's "
+                    ".git is read-only at every level",
+                    "run: commands can reach the network (needed for the model API); CrewDesk's "
+                    "outer Seatbelt box enforces every filesystem boundary without nesting",
+                    "every level: users' folders (/Users, home, /Volumes) are hidden in the box "
+                    "except the project, dsh's state folder and program files; system folders and "
+                    "world-readable files elsewhere stay readable",
+                    "usage is reported in tokens; dsh does not report cost",
+                ]
+            else:
+                if not self.levels_for(platform):
+                    notes.append("bubblewrap (bwrap) is required and was not found")
+                notes += [
+                    "always runs inside the CrewDesk bubblewrap box; the project's .git is "
+                    "read-only at every level",
+                    "run: commands can reach the network (dsh's command sandbox and the box "
+                    "leave it open); the Claude Code and Antigravity run levels block it",
+                    "every level: users' folders (home, /mnt, /media, /run/user) are hidden in "
+                    "the box except the project, dsh's state folder and program files; system "
+                    "folders and world-readable files elsewhere stay readable",
+                    "usage is reported in tokens; dsh does not report cost",
+                ]
         return tuple(notes)
 
     # -- running ------------------------------------------------------------------
@@ -222,37 +253,55 @@ class DshCliAdapter(CliAdapter):
     def launch(self, turn: Turn, command: List[str]) -> Launch:
         tmp = tempfile.mkdtemp(prefix="crewdesk-dsh-")
         cleanup = [lambda: shutil.rmtree(tmp, ignore_errors=True)]
-        patch = os.path.join(tmp, "level.patch.yml")
+        is_darwin = platform_key() == "darwin"
+        if is_darwin:
+            # Keep the readonly patch dir and writable temp dir as siblings so
+            # SBPL readonly rules never shadow TMPDIR.
+            patch_dir = os.path.join(tmp, "patch")
+            ptmp = os.path.join(tmp, "tmp")
+            os.makedirs(patch_dir)
+            os.makedirs(ptmp)
+            patch = os.path.join(patch_dir, "level.patch.yml")
+            env_extra = {"DSH_TELEMETRY_MODE": "DISABLED", "TMPDIR": ptmp,
+                         "GIT_CONFIG_GLOBAL": "/dev/null"}
+            extra_writable: Tuple[str, ...] = (ptmp,)
+        else:
+            patch_dir = tmp
+            patch = os.path.join(tmp, "level.patch.yml")
+            env_extra = {"DSH_TELEMETRY_MODE": "DISABLED"}
+            extra_writable = ()
         with open(patch, "w", encoding="utf-8", newline="\n") as f:
             # A JSON array is valid YAML.
             json.dump(level_patch(turn.level, turn.model, turn.effort), f, indent=1)
-        env = self.child_env({"DSH_TELEMETRY_MODE": "DISABLED"})
+        env = self.child_env(env_extra)
         hidden = box.user_data_paths()
         command, program = box.prepare_program(command, hidden, env.get("PATH"))
         argv = command + [
             "headless",
             "--patch", patch,
             "--json",
-            "--permission-mode", LEVEL_PRESET[turn.level],
+            "--permission-mode", permission_preset(turn.level),
             "--approval-policy", "never",
         ]
         if turn.resume_session:
             argv += ["--session-id", turn.resume_session]
         argv.append("-")  # the brief is read from stdin
         try:
-            argv = self._box(argv, turn, tmp, hidden, program)
+            argv = self._box(argv, turn, patch_dir, hidden, program,
+                             extra_writable=extra_writable)
         except box.BoxUnavailable:
             for step in cleanup:
                 step()
             raise
         return Launch(argv=argv, env=env, input_text=turn.brief, cleanup=cleanup)
 
-    def _box(self, argv: List[str], turn: Turn, tmp: str, hidden: Tuple[str, ...],
-             program: Tuple[str, ...]) -> List[str]:
-        # Users' folders (home, /mnt, ...) are hidden at every level; only dsh's
-        # program files, its state folder, the patch and the project come back.
-        writable = [dsh_home()]
-        readonly = list(program) + [tmp]
+    def _box(self, argv: List[str], turn: Turn, patch_dir: str, hidden: Tuple[str, ...],
+             program: Tuple[str, ...], *, extra_writable: Tuple[str, ...] = ()) -> List[str]:
+        # Users' folders (home, /mnt, ... or /Users, /Volumes) are hidden at
+        # every level; only dsh's program files, its state folder, the patch
+        # (plus private TMPDIR on macOS) and the project come back.
+        writable = [dsh_home(), *extra_writable]
+        readonly = list(program) + [patch_dir]
         if turn.level >= Level.EDIT:
             writable.append(turn.workdir)
             git = os.path.join(turn.workdir, ".git")
@@ -316,7 +365,7 @@ class DshTranslator(Translator):
                 self.session_sent = True
                 # dsh 0.2.2-rc.5 names no model anywhere in its --json output.
                 text = (f"effort {self.turn.effort or 'not set'}, "
-                        f"permission preset {LEVEL_PRESET[self.turn.level]}")
+                        f"permission preset {permission_preset(self.turn.level)}")
                 if self.turn.model or self.turn.effort:
                     text += f", model in the patch: {self.turn.model or DEFAULT_MODEL}"
                 return [SessionEvent(sid), ModelEvent(None), StepEvent(text)]

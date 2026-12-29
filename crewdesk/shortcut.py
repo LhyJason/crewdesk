@@ -18,14 +18,16 @@ with ``wslpath``; both are reached through a :class:`System`, which tests
 replace. ``--dry-run`` asks for the folders, prints what would be done and
 writes nothing.
 
-The icon is drawn here (the favicon's shapes: a blue rounded square, two
-white dots, a white bar), as an ICO file with 16, 32 and 48 pixel bitmaps
-and a 256 pixel PNG, using only the standard library.
+The icon comes from ``windows/crewdesk.ico`` (16, 32 and 48 pixel bitmaps
+and a 256 pixel PNG: a white rounded square holding three C-shaped arcs in
+purple, blue and light blue around an orange rounded square), with a pure
+standard-library fallback renderer.
 """
 
 from __future__ import annotations
 
 import base64
+import math
 import ntpath
 import os
 import posixpath
@@ -326,9 +328,13 @@ def install_shortcut(out: TextIO, port: int = DEFAULT_PORT, dry_run: bool = Fals
 
 # The icon ------------------------------------------------------------------
 
-_BLUE = (0x2F, 0x5D, 0x8A)
-_WHITE = (0xFF, 0xFF, 0xFF)
+_WHITE = (0xF7, 0xF8, 0xFB)
+_PURPLE = (0x8B, 0x5E, 0xEC)
+_BLUE = (0x48, 0x5B, 0xE6)
+_LIGHT_BLUE = (0x6E, 0x82, 0xF5)
+_ORANGE = (0xF6, 0xA3, 0x2B)
 ICON_SIZES = (16, 32, 48, 256)
+ICON_FILE = os.path.join(WINDOWS_DIR, ICON)
 
 
 def _in_round_rect(x: float, y: float, left: float, top: float, width: float, height: float,
@@ -341,13 +347,22 @@ def _in_round_rect(x: float, y: float, left: float, top: float, width: float, he
 
 
 def _colour(x: float, y: float) -> Optional[Tuple[int, int, int]]:
-    """The favicon (a 16 by 16 drawing) at one point; None outside it."""
-    if not _in_round_rect(x, y, 0, 0, 16, 16, 3):
+    """Fallback drawing of the icon (a 16 by 16 grid); None outside it."""
+    if not _in_round_rect(x, y, 0.7, 0.7, 14.6, 14.6, 3.4):
         return None
-    if ((x - 5) ** 2 + (y - 6) ** 2 <= 4 or (x - 11) ** 2 + (y - 6) ** 2 <= 4
-            or _in_round_rect(x, y, 3, 10, 10, 2, 1)):
-        return _WHITE
-    return _BLUE
+    if _in_round_rect(x, y, 6.1, 6.1, 3.8, 3.8, 0.9):
+        return _ORANGE
+    dx, dy = x - 8.0, y - 8.0
+    dist = math.hypot(dx, dy)
+    if 3.6 <= dist <= 5.8:
+        deg = math.degrees(math.atan2(dy, dx))
+        if -130.0 <= deg <= -32.0:
+            return _PURPLE
+        if deg >= 138.0 or deg <= -138.0:
+            return _BLUE
+        if 32.0 <= deg <= 130.0:
+            return _LIGHT_BLUE
+    return _WHITE
 
 
 def icon_pixels(size: int) -> List[List[Tuple[int, int, int, int]]]:
@@ -412,7 +427,10 @@ def _png_entry(size: int) -> bytes:
 
 
 def icon_bytes(sizes: Sequence[int] = ICON_SIZES) -> bytes:
-    """The ICO file: bitmaps up to 48 pixels, PNG above."""
+    """The ICO file: bundled asset for the standard sizes, else rendered."""
+    if tuple(sizes) == ICON_SIZES and os.path.isfile(ICON_FILE):
+        with open(ICON_FILE, "rb") as f:
+            return f.read()
     images = [_png_entry(size) if size > 48 else _bmp_entry(size) for size in sizes]
     head = struct.pack("<HHH", 0, 1, len(images))
     offset = len(head) + 16 * len(images)

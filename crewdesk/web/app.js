@@ -195,6 +195,10 @@
     return el("span", { class: "tag " + (cls || ""), text });
   }
 
+  function metaItem(text, cls) {
+    return el("span", { class: cls ? "meta-item " + cls : "meta-item", text });
+  }
+
   function who(kind) {
     return el("span", { class: "who who-" + kind, text: t("who_" + kind) });
   }
@@ -539,19 +543,28 @@
     app.shownNotes.delete(id);
   }
 
-  // The control in the side bar: off until the user asks for it; then the
-  // two kinds can be turned off. Never asks for permission by itself.
+  // Notification controls live in the top-bar menu: off until the user asks
+  // for permission; then the two kinds can be toggled individually.
   function renderNotify() {
     const box = document.getElementById("notify");
+    const toggle = document.getElementById("notify-toggle");
     box.replaceChildren(el("h2", { text: t("notifyTitle") }));
+    const syncToggle = (state) => {
+      if (!toggle) return;
+      toggle.textContent = t("notifyShort");
+      toggle.className = "ghost-btn" + (state ? " " + state : "");
+    };
     if (!notifySupported()) {
+      syncToggle("");
       box.append(el("p", { class: "muted small", text: t("notifyUnsupported") }));
       return;
     }
     const perm = Notification.permission;
     if (perm === "denied") {
+      syncToggle("notify-warn");
       box.append(el("p", { class: "warn small", text: t("notifyDenied") }));
     } else if (perm !== "granted") {
+      syncToggle(app.notifyProblem ? "notify-warn" : "");
       const ask = button(t("notifyAsk"), "", async () => {
         ask.disabled = true;
         try {
@@ -564,16 +577,21 @@
       box.append(el("div", { class: "actions" }, ask), el("p", { class: "muted small", text: t("notifyAbout") }));
     } else {
       const prefs = notifyPrefs();
+      const refreshDot = () => {
+        const cur = notifyPrefs();
+        syncToggle(app.notifyProblem ? "notify-warn" : (cur.waiting || cur.ended ? "notify-on" : ""));
+      };
+      refreshDot();
       for (const [kind, key] of [["waiting", "notifyKindWaiting"], ["ended", "notifyKindEnded"]]) {
         const box2 = el("input", { type: "checkbox", id: "notify-" + kind, checked: prefs[kind] });
         box2.addEventListener("change", () => {
           const now = notifyPrefs();
           now[kind] = box2.checked;
           localStorage.setItem(NOTIFY_KEY, JSON.stringify(now));
+          refreshDot();
         });
         box.append(el("label", { class: "check notify-kind", for: "notify-" + kind }, box2, " ", t(key)));
       }
-      box.append(el("p", { class: "muted small", text: t("notifyAbout") }));
     }
     if (app.notifyProblem) box.append(el("p", { class: "warn small", text: t("notifyFailedToShow", app.notifyProblem) }));
   }
@@ -602,6 +620,11 @@
 
   function runCost(c) {
     return partsText(L.runCostParts(c, usd), " · ");
+  }
+
+  function runCostShort(c) {
+    if (!c || !c.api_usd) return "";
+    return c.unknown ? usd(c.api_usd) + " ?" : usd(c.api_usd);
   }
 
   // While the pointer is over the list or keyboard focus is in it, rows do
@@ -706,23 +729,22 @@
     const selected = app.view === "run" && app.run && app.run.id === id;
     const name = runName(id);
     const cost = runCost(r.cost);
+    const shortCost = runCostShort(r.cost);
     const mark = marks[id];
     item.li.className = selected ? "selected" : "";
     if (selected) item.btn.setAttribute("aria-current", "true");
     else item.btn.removeAttribute("aria-current");
-    // A named run shows its name; the request is then its tooltip.
-    if (name && r.request) item.btn.title = r.request;
+    item.btn.dataset.runId = id;
+    const tip = [name && r.request ? r.request : null, cost || null].filter(Boolean).join("\n");
+    if (tip) item.btn.title = tip;
     else item.btn.removeAttribute("title");
-    item.btn.replaceChildren(...[
+    item.btn.replaceChildren(
       el("span", { class: "run-line" },
         mark ? el("span", { class: "unread-dot", role: "img", "aria-label": t("unreadLabel"),
           title: t("unread_" + mark.kind) }) : null,
-        el("span", { class: "chip chip-" + cls, text: t(key) })),
-      el("span", { class: "run-request" + (name ? " run-named" : ""), text: name || r.request || r.error || "" }),
-      el("span", { class: "run-id", text: id }),
-      // (replaceChildren would show a null as the text "null"). The cost
-      // wraps instead of being cut off (the English words are longer).
-      cost ? el("span", { class: "run-cost", text: cost }) : null].filter(Boolean));
+        el("span", { class: "chip chip-" + cls, text: t(key) }),
+        shortCost ? el("span", { class: "run-cost", text: shortCost }) : null),
+      el("span", { class: "run-request" + (name ? " run-named" : ""), text: name || r.request || r.error || "" }));
     return item.li;
   }
 
@@ -857,6 +879,15 @@
 
   function runName(id) {
     return groupsOk() && app.groups.run_names ? app.groups.run_names[id] || "" : "";
+  }
+
+  // Human-readable label for a run (custom name or first line of request);
+  // never falls back to a raw run_id.
+  function runDisplayName(id) {
+    const custom = runName(id);
+    if (custom) return custom;
+    const row = app.runs.find((r) => r.run_id === id);
+    return row && row.request ? L.shortLine(row.request, 40) : "";
   }
 
   function limitOf(what, fallback) {
@@ -1067,7 +1098,7 @@
   function renameRun(run, from) {
     const max = limitOf("run_name", 120);
     const now = runName(run.id);
-    return askField({ title: t("renameRunTitle", run.id), label: t("runNameLabel"), hint: t("runNameHint", max),
+    return askField({ title: t("renameRunTitle"), label: t("runNameLabel"), hint: t("runNameHint", max),
       max, confirm: t("saveName"), value: now, returnFocus: from,
       submit: async (v) => {
         if (Array.from(v.trim()).length > max) return t("nameTooLong", max);
@@ -1081,19 +1112,24 @@
       } });
   }
 
-  // The run's header: its name when it has one (with its id and its request
-  // under it), else "Run ID". The request also stays first in the timeline.
+  // The run's header: human-readable name or request; internal run_id lives
+  // only in dataset attributes and window.crewdeskDebug().
   function renderRunTitle(run) {
     const dom = run.dom;
     if (!dom) return;
     const name = runName(run.id);
-    const title = name || t("runTitle", run.id);
+    const row = app.runs.find((r) => r.run_id === run.id);
+    const req = (run.state && run.state.request) || (row && row.request) || "";
+    const title = name || (req ? L.shortLine(req, 80) : t("runFallbackTitle"));
     if (dom.title.textContent !== title) dom.title.textContent = title;
-    dom.runId.hidden = !name;
-    dom.runId.textContent = t("runTitle", run.id);
-    const req = name && run.state ? L.shortLine(run.state.request || "", 200) : "";
-    dom.request.hidden = !req;
-    dom.request.textContent = req ? t("requestLine", req) : "";
+    dom.title.dataset.runId = run.id;
+    const st = run.state;
+    const tip = [];
+    if (req) tip.push(req);
+    if (st && st.workdir) tip.push(t("project", st.workdir));
+    if (st && st.started) tip.push(t("startedAt", new Date(st.started).toLocaleString()));
+    if (tip.length) dom.title.title = tip.join("\n");
+    else dom.title.removeAttribute("title");
     dom.rename.hidden = !groupsOk();
   }
 
@@ -1133,7 +1169,7 @@
     const box = view();
     const notice = el("div", { class: "banner login-notice", role: "status", hidden: true });
     app.loginNotice = notice;
-    box.replaceChildren(notice, el("p", { class: "intro", text: t("homeIntro") }));
+    box.replaceChildren(notice);
     try {
       app.session = app.session || await api("GET", "/api/session");
       app.settings = await api("GET", "/api/settings");
@@ -1144,8 +1180,8 @@
     if (app.view !== "home") return;
     const s = app.settings;
     box.append(el("h2", { text: t("team") }),
-      el("p", { class: "muted" }, t("dataFolder", app.session.home)),
-      el("p", { class: "muted" }, t("settingsFile", s.settings_file)));
+      el("div", { class: "home-meta muted small" }, t("dataFolder", app.session.home), " · ",
+        t("settingsFile", s.settings_file)));
     const toSettings = el("div", { class: "actions" }, button(t("teamSettings"), "", () => openSettings()));
     if (!s.ok) {
       box.append(el("div", { class: "error" }, t("settingsProblem"), pre(s.error)),
@@ -1523,13 +1559,11 @@
     const pendingBarText = el("span", { class: "pending-bar-text" });
     const pendingBarBtn = button(t("pendingBarJump"), "", () => jumpToPending(run));
     const dom = {
-      title: el("h2"), status: el("span", { class: "chip" }), meta: el("div", { class: "muted small run-meta" }),
+      title: el("h2"), status: el("span", { class: "chip" }),
       members: el("span", { class: "b-members" }),
-      runId: el("span", { class: "muted small", hidden: true }),
-      request: el("div", { class: "muted small run-request-line", hidden: true }),
-      driver: el("div", { class: "driver" }),
-      resume: button(t("resume"), "primary", () => act(run, "resume")),
-      stop: button(t("stop"), "danger", () => stopRun(run)),
+      driver: el("div", { class: "driver", hidden: true }),
+      resume: button(t("resume"), "primary small-btn", () => act(run, "resume")),
+      stop: button(t("stop"), "danger small-btn", () => stopRun(run)),
       error: el("div", { class: "error", hidden: true }),
       pendingBar: el("div", { class: "pending-bar", role: "status", hidden: true },
         el("span", { class: "pending-bar-dot", "aria-hidden": "true" }), pendingBarText, pendingBarBtn),
@@ -1551,12 +1585,12 @@
     // Clicking "jump to latest" leaves keyboard focus where it was.
     dom.jump.addEventListener("mousedown", (e) => e.preventDefault());
     guardCard(run, dom.pending);
-    dom.timelinePane = el("section", { class: "timeline-view", role: "tabpanel" }, dom.timeline, dom.pending);
+    dom.timelinePane = el("section", { class: "timeline-view", role: "tabpanel" }, dom.timeline, dom.pending, dom.composer.box);
     dom.resume.hidden = true;
     dom.stop.hidden = true;
     dom.jump.hidden = true;
     dom.rename = button(t("renameRun"), "small-btn", () => renameRun(run, dom.rename));
-    dom.rename.setAttribute("aria-label", t("renameRunTitle", run.id));
+    dom.rename.setAttribute("aria-label", t("renameRun"));
     run.dom = dom;
     run.cards = new Map();
     run.lastGuard = null;
@@ -1573,12 +1607,14 @@
     }
     const headBar = el("div", { class: "run-head-bar" },
       el("div", { class: "run-head-inner" },
-        el("div", { class: "run-head" }, dom.title, dom.status, dom.members, dom.runId, dom.rename),
-        dom.request, dom.meta, el("div", { class: "run-actions" }, dom.driver, dom.resume, dom.stop),
+        el("div", { class: "run-head" }, dom.title, dom.status, dom.members,
+          el("div", { class: "run-head-actions" }, dom.rename, dom.resume, dom.stop)),
+        dom.driver,
         dom.tabs, dom.pendingBar));
+    headBar.dataset.runId = run.id;
     const content = el("div", { class: "run-content" },
       dom.error, dom.final, dom.plan,
-      dom.timelinePane, dom.changes, dom.cost, dom.kept, dom.composer.box, dom.jump);
+      dom.timelinePane, dom.changes, dom.cost, dom.kept, dom.jump);
     view().classList.add("is-run");
     view().replaceChildren(headBar, content);
     renderRunTitle(run);
@@ -1618,8 +1654,10 @@
     const steps = Array.isArray(st.steps) ? st.steps.length : 0;
     dom.tabBtns.changes.textContent = steps ? t("tabChangesCount", steps) : t("tabChanges");
     const row = app.runs.find((r) => r.run_id === run.id);
-    const cost = row && row.cost ? runCost(row.cost) : "";
-    dom.tabBtns.cost.textContent = cost ? t("tabCostAmount", cost) : t("tabCost");
+    const fullCost = row && row.cost ? runCost(row.cost) : "";
+    const shortCost = row && row.cost ? runCostShort(row.cost) : "";
+    dom.tabBtns.cost.textContent = shortCost ? t("tabCostAmount", shortCost) : t("tabCost");
+    dom.tabBtns.cost.title = fullCost;
     const keptN = typeof run.keptTotal === "number" ? run.keptTotal
       : (typeof st.kept === "number" && st.kept > 0 ? st.kept : 0);
     dom.tabBtns.kept.textContent = keptN ? t("tabKeptCount", keptN) : t("tabKept");
@@ -1669,6 +1707,17 @@
     const show = run.tab === "timeline" && !run.history && L.showJump(run.follow, bottomDistance());
     run.dom.jump.hidden = !show;
     run.dom.jump.textContent = run.newBelow ? t("jumpLatestNew", run.newBelow) : t("jumpLatest");
+    if (show && run.dom.composer && !run.dom.composer.box.hidden &&
+        getComputedStyle(run.dom.composer.box).position === "sticky") {
+      const rect = run.dom.composer.box.getBoundingClientRect();
+      if (rect.height > 0 && rect.top < window.innerHeight && rect.bottom > 0) {
+        run.dom.jump.style.bottom = (Math.ceil(window.innerHeight - rect.top) + 12) + "px";
+      } else {
+        run.dom.jump.style.bottom = "24px";
+      }
+    } else {
+      run.dom.jump.style.bottom = "24px";
+    }
   }
 
   function newMarker() {
@@ -1944,7 +1993,11 @@
 
   function sysNotice(kind, ts, metaParts, body) {
     const cls = kind === "guard" ? "sys sys-guard" : kind === "end" ? "sys sys-end" : "sys";
-    const head = el("div", { class: "sys-head" }, who(kind === "end" ? "engine" : kind), metaParts, timeOf(ts));
+    const hideWho = kind === "engine" || kind === "end";
+    if (hideWho && body && (!metaParts || !metaParts.length)) {
+      return el("div", { class: cls + " sys-inline" }, el("div", { class: "sys-body" }, body), timeOf(ts));
+    }
+    const head = el("div", { class: "sys-head" }, hideWho ? null : who(kind), metaParts, timeOf(ts));
     return el("div", { class: cls }, head, body ? el("div", { class: "sys-body" }, body) : null);
   }
 
@@ -1966,17 +2019,17 @@
     if (v.model_reported === true && v.reported_model && L.modelDiffers(v.model, v.reported_model)) {
       return tag(t("modelMismatch", v.reported_model, v.model), "warn");
     }
-    return tag(modelText(v));
+    return metaItem(modelText(v));
   }
 
   function endTags(v) {
-    const out = [tag(v.status === "ok" ? t("ok") : t("failed").replace(/[:：]\s*$/, ""),
-      v.status === "ok" ? "ok" : "bad")];
-    if (v.seconds !== null && v.seconds !== undefined) out.push(tag(t("duration", seconds(v.seconds))));
+    const out = [];
+    if (v.status !== "ok") out.push(tag(t("failed").replace(/[:：]\s*$/, ""), "bad"));
+    if (v.seconds !== null && v.seconds !== undefined) out.push(metaItem(t("duration", seconds(v.seconds))));
     out.push(modelMetaTag(v));
     // A member billed by subscription: only its tool's estimate, not counted.
     if (v.cost_usd !== null && v.cost_usd !== undefined) {
-      out.push(tag(v.cost_counted === false ? t("costEstimateShort", usd(v.cost_usd)) : t("cost", num(v.cost_usd))));
+      out.push(metaItem(v.cost_counted === false ? t("costEstimateShort", usd(v.cost_usd)) : t("cost", num(v.cost_usd))));
     }
     return out;
   }
@@ -2035,22 +2088,25 @@
         }
         break;
       case "config": {
-        const own = v.dispatcher_model || v.dispatcher_effort
-          ? " (" + t("dispatcherOwn", v.dispatcher_model || t("toolDefault"),
-            v.dispatcher_effort ? valueText("effort", v.dispatcher_effort) : t("toolDefault")) + ")" : "";
-        tl.append(sysNotice("engine", item.ts, [],
-          el("span", { text: t("teamLine", v.members.join(", "), v.dispatcher, v.workdir) + own })));
+        run.debugConfig = v;
+        const extra = [v.dispatcher_model, v.dispatcher_effort ? valueText("effort", v.dispatcher_effort) : null]
+          .filter(Boolean).join(" / ");
+        const disp = extra ? v.dispatcher + " (" + extra + ")" : v.dispatcher;
+        const others = (v.members || []).filter((id) => id !== v.dispatcher);
+        const line = others.length ? t("teamBrief", disp, others.join(t("listSep"))) : t("teamBriefSolo", disp);
+        tl.append(sysNotice("engine", item.ts, [], el("span", { class: "small", text: line })));
         break;
       }
       case "project_record": {
-        const body = el("div", null, el("span", { class: "small" }, t("projectRecord"), v.text));
+        run.debugProjectRecord = v;
         if (v.kept && v.kept.length) {
-          body.append(el("div", { class: "small" }, t("recordKept", v.kept.length),
-            el("ul", { class: "kept-given" }, v.kept.map((k) => el("li", null, el("strong", { text: k.name }), " ",
-              t("keptFrom", k.run_id, k.step, k.member), k.cut ? " " + t("keptCut", k.chars) : "")))));
+          const names = v.kept.map((k) => k.name).join(t("listSep"));
+          const body = el("span", { class: "small", text: t("keptContextLine", names) });
+          if (v.kept_left_out) {
+            body.append(" ", el("span", { class: "muted", text: t("recordKeptLeftOut", v.kept_left_out) }));
+          }
+          tl.append(sysNotice("engine", item.ts, [], body));
         }
-        if (v.kept_left_out) body.append(el("div", { class: "muted small", text: t("recordKeptLeftOut", v.kept_left_out) }));
-        tl.append(sysNotice("engine", item.ts, [], body));
         break;
       }
       case "dispatch_start": {
@@ -2058,7 +2114,7 @@
         const label = el("strong", { text: t("thinking", v.member) });
         const stepBadge = v.step ? stepTag(v) : null;
         const metaRow = el("span", { class: "tags" },
-          stepBadge, tag(t("dispatcherBadge")),
+          stepBadge,
           status, tag(t("notRunning"), "stalled"));
         const detailsBody = el("div", { class: "meta-details-body" },
           tag(v.assignment, "aid"),
@@ -2069,7 +2125,7 @@
         const decisionArea = el("div", { class: "decision-area" });
         const body = el("div", null, decisionArea);
         const node = chatMsg("in", "bubble-disp", avatar(v.member, true, false),
-          [label, stepBadge ? null : tag(t("dispatcherBadge")), timeOf(item.ts)], body, foot);
+          [label, timeOf(item.ts)], body, foot);
         tl.append(node);
         const rec = { label, tags: metaRow, status, body, decisionArea, detailsBody, steps: null,
           assignment: v.assignment, member: v.member, hasDecision: false };
@@ -2213,21 +2269,45 @@
         break;
       }
       case "guard": {
+        if (run.lastDispatch && !run.lastDispatch.hasDecision) {
+          const ld = run.lastDispatch;
+          ld.hasDecision = true;
+          ld.label.textContent = t("dispatchEndedNoDecision", memberName(ld.member));
+          ld.decisionArea.append(el("div", { class: "muted small", text: t("dispatchNoDecision") }));
+        }
         run.lastDispatch = null;
         const why = explained(L.guardExplain(v), v.text);
-        tl.append(sysNotice("guard", item.ts, [tag(v.rule, "rule"),
+        const notice = sysNotice("guard", item.ts, [tag(v.rule, "rule"),
           tag(has("guardOutcome_" + v.outcome) ? t("guardOutcome_" + v.outcome) : v.outcome, "outcome-" + v.outcome),
           v.message ? tag(t(v.outcome === "reject" ? "guardRefusedMessage" : "guardAboutMessage", v.message), "by-you") : null,
           v.step ? tag(t("stepOf_" + v.step)) : null],
-        why));
+        why);
+        tl.append(notice);
         // Its pause comes next and says the rest (see L.guardPauseFields).
-        run.lastGuard = { seq: item.seq, v, why };
+        run.lastGuard = { seq: item.seq, v, why, head: notice.querySelector(".sys-head") };
         break;
       }
       case "paused": {
         run.lastDispatch = null;
         const g = run.lastGuard && run.lastGuard.seq === item.seq - 1 ? run.lastGuard : null;
         const both = g ? L.guardPauseFields(g.v, v) : null;
+        if (both && g && g.head) {
+          // Fold the pause into the guard notice just above instead of repeating it.
+          const why = explained(L.pauseExplain(both), g.v.text);
+          g.why.replaceWith(why);
+          g.why = why;
+          const timeNode = g.head.querySelector(".time");
+          const pauseTag = el("strong", { text: t("pausedLine") });
+          const aidTag = tag(v.pause, "aid");
+          if (timeNode) {
+            g.head.insertBefore(pauseTag, timeNode);
+            g.head.insertBefore(aidTag, timeNode);
+          } else {
+            g.head.append(pauseTag, aidTag);
+          }
+          run.lastGuard = null;
+          break;
+        }
         if (both) {
           // The guard line just above is explained again, as the card is.
           const why = explained(L.pauseExplain(both), g.v.text);
@@ -2399,9 +2479,6 @@
     run.dom.status.textContent = t(key);
     run.dom.status.className = "chip chip-" + cls;
     renderRunTitle(run);
-    const meta = [t("project", st.workdir || "?")];
-    if (st.started) meta.push(t("startedAt", new Date(st.started).toLocaleString()));
-    run.dom.meta.textContent = meta.join(" · ");
     // A step without an end is only "running" while this server works on it.
     run.dom.timeline.classList.toggle("idle", !!st.end || !(st.driver && st.driver.by === "here" && st.driver.busy));
     renderRunMembers(run);
@@ -2424,6 +2501,7 @@
     const d = st.driver || {};
     const box = run.dom.driver;
     box.replaceChildren();
+    box.hidden = true;
     const ended = !!st.end;
     run.dom.resume.hidden = ended || d.by !== "nobody" || !st.dispatch_run;
     run.dom.stop.hidden = ended || d.by === "elsewhere" || !st.dispatch_run;
@@ -2432,14 +2510,15 @@
     // for a moment after writing its end.
     if (ended) return;
     if (d.by === "here") {
-      box.append(el("span", { class: d.busy ? "busy" : "", text: d.stopping ? t("driverStopping")
-        : d.busy ? t("driverBusy") : t("driverHere") }));
+      if (d.stopping) box.append(el("span", { text: t("driverStopping") }));
+      else if (d.busy) box.append(el("span", { class: "busy", text: t("driverBusy") }));
     } else if (d.by === "elsewhere") {
       box.append(el("span", { class: "warn", text: t("driverElsewhere", d.pid || "?") }));
     } else if (d.by === "nobody") {
       box.append(el("span", { text: t("driverNobody") }));
       if (d.error) box.append(el("div", { class: "error" }, t("driverError"), " ", d.error));
     }
+    box.hidden = !box.childNodes.length;
   }
 
   function seenPauses() {
@@ -2487,6 +2566,8 @@
     if (hadFocus) box.focus({ preventScroll: true });
     box.replaceChildren();
     box.hidden = !p;
+    if (run.dom.timelinePane) run.dom.timelinePane.classList.toggle("has-pending", !!p);
+    updateJump(run);
     if (run.dom.pendingBar) {
       run.dom.pendingBar.hidden = !p;
       if (p) run.dom.pendingBarText.textContent = t("pendingBarLabel", pauseKind(p));
@@ -3128,21 +3209,18 @@
     const st = run.state;
     const c = run.dom.composer;
     if (!st || !c) return;
-    c.box.hidden = !st.dispatch_run;
-    if (!st.dispatch_run) return;
-    const d = st.driver || {};
     const ended = !!st.end;
-    // An ended run is never reopened: the box offers a new task in the
-    // same project (the "continue in this project" path).
-    c.input.hidden = ended;
-    c.queue.hidden = ended || !(st.queue || []).length;
-    c.ended.hidden = !ended;
-    if (ended) {
-      c.note.hidden = true;
-      c.ended.replaceChildren(el("p", { class: "muted small", text: t("composerEnded") }),
-        ...(st.workdir ? [el("div", { class: "actions" }, button(t("newTaskHere"), "primary", () => openNew(st.workdir)))] : []));
+    // Ended runs already offer "Continue in this project" in the final report card;
+    // hide the bottom composer so nothing repeats or floats over the timeline.
+    c.box.hidden = !st.dispatch_run || ended;
+    if (!st.dispatch_run || ended) {
+      updateJump(run);
       return;
     }
+    const d = st.driver || {};
+    c.input.hidden = false;
+    c.queue.hidden = !(st.queue || []).length;
+    c.ended.hidden = true;
     const canSend = d.by === "here" && !d.stopping;
     c.mb.text.disabled = !canSend;
     c.mb.level.disabled = !canSend;
@@ -3189,6 +3267,7 @@
         })));
     }
     c.mb.update();
+    updateJump(run);
   }
 
   async function sendMessage(run) {
@@ -3266,7 +3345,7 @@
     if (!data) return;
     const d = data.driver || {};
     const can = canChange(data);
-    box.replaceChildren(el("p", { class: "muted small", text: t("changesIntro") }));
+    box.replaceChildren();
     if (data.repo_problem) box.append(el("div", { class: "error" }, t("repoProblem"), pre(data.repo_problem)));
     if (data.snapshots_removed) box.append(el("p", { class: "warn", text: t("snapshotsRemoved") }));
     else if (d.by === "elsewhere") box.append(el("p", { class: "warn", text: t("undoElsewhere", d.pid || "?") }));
@@ -3557,11 +3636,12 @@
 
   function renderRefs(run, data, can) {
     const box = el("div", { class: "refs" });
+    box.dataset.runId = run.id;
     const r = data.refs || {};
     if (r.count === null || r.count === undefined) {
       box.append(el("p", { class: "muted small" }, t("refsUnknown"), " ", r.error || ""));
     } else {
-      box.append(el("p", { class: "small", text: t("refsCount", r.count, run.id) }));
+      box.append(el("p", { class: "small", text: t("refsCount", r.count) }));
       if (r.count > 0 && !data.ended) box.append(el("p", { class: "muted small", text: t("refsNotEnded") }));
       else if (r.count > 0 && can) {
         box.append(el("div", { class: "actions" }, button(t("refsRemove", r.count), "danger", () => removeRefs(run, data))));
@@ -3573,11 +3653,11 @@
 
   async function removeRefs(run, data) {
     const n = data.refs.count;
-    const ok = await askConfirm({ title: t("refsRemoveTitle", run.id),
+    const ok = await askConfirm({ title: t("refsRemoveTitle"),
       body: [el("p", { class: "warn" }, el("strong", { text: t("cannotUndo") })),
-        el("p", { text: t("refsRemoveText", n, run.id, data.workdir) }),
+        el("p", { text: t("refsRemoveText", n, data.workdir) }),
         el("p", { class: "warn", text: t("refsRemoveAfter") }),
-        el("p", { class: "muted small", text: t("refsRemoveSame", run.id) })],
+        el("p", { class: "muted small", text: t("refsRemoveSame") })],
       confirm: t("refsRemoveConfirm", n), danger: true });
     if (!ok) return;
     run.ui.notes.clear(); // what earlier undos said is out of date now
@@ -3625,8 +3705,9 @@
         } catch (e) {
           if (!(e.body && e.body.code === "name_used")) return keptErrorText(e);
           const old = (e.body.extra && e.body.extra.kept) || (e.body.kept) || {};
+          const oldLabel = runDisplayName(old.run_id) || old.step || t("runFallbackTitle");
           const yes = await askConfirm({ title: t("keptReplaceTitle", name),
-            body: [el("p", { text: t("keptReplaceBody", name, old.run_id || "?", old.step || "?") })],
+            body: [el("p", { text: t("keptReplaceBody", name, oldLabel) })],
             confirm: t("keptReplace") });
           if (!yes) return t("keptErr_name_used");
           try {
@@ -3658,6 +3739,7 @@
   }
 
   function renderKept(run, box, data) {
+    run.debugKept = Array.isArray(data.kept) ? data.kept : null;
     run.keptTotal = Array.isArray(data.kept) ? data.kept.length : 0;
     updateTabBadges(run);
     box.replaceChildren(el("p", { class: "muted small", text: t("keptIntro", data.limit) }));
@@ -3680,11 +3762,15 @@
     const when = new Date(k.at);
     const head = el("div", { class: "kept-head" }, el("strong", { class: "kept-name", text: k.name }),
       el("span", { class: "tags" }, marks));
-    const from = el("div", { class: "muted small" }, t("keptFrom", k.run_id, k.step, k.member || "?"), " · ",
+    const srcRun = runDisplayName(k.run_id);
+    const fromText = srcRun ? t("keptFromShort", k.member || "?", srcRun) : t("keptFromMemberOnly", k.member || "?");
+    const from = el("div", { class: "muted small" }, fromText, " · ",
       el("span", { title: k.at, text: isNaN(when) ? k.at : when.toLocaleString() }),
       k.chars ? " · " + t("keptChars", k.chars) : "");
     const body = el("div", { class: "kept-body" });
     const item = el("li", { class: "kept-item" }, head, from, body);
+    item.dataset.runId = k.run_id;
+    item.dataset.step = k.step;
     if (k.problem) {
       body.append(el("div", { class: "error small", text: k.problem }));
     } else {
@@ -3731,8 +3817,9 @@
   }
 
   async function removeKept(run, k, b) {
+    const srcLabel = runDisplayName(k.run_id) || k.member || k.step || t("runFallbackTitle");
     const ok = await askConfirm({ title: t("keptRemoveTitle", k.name),
-      body: [el("p", { text: t("keptRemoveBody", k.name, k.run_id, k.step) })],
+      body: [el("p", { text: t("keptRemoveBody", k.name, srcLabel) })],
       confirm: t("keptRemove"), danger: true });
     if (!ok) return;
     b.disabled = true;
@@ -3776,7 +3863,7 @@
 
   function renderCost(box, c) {
     const tot = c.total;
-    box.replaceChildren(el("p", { class: "muted small", text: t("costIntro") }),
+    box.replaceChildren(
       el("p", null, el("strong", { text: t("costTotal") }), " ", usdCell({ usd: tot.usd, unknown: tot.unknown }),
         tot.subscription_usd ? " · " + t("costSubscriptionApart", usd(tot.subscription_usd)) : "",
         " · ", t("tokensTotal", tot.tokens)));
@@ -3814,8 +3901,7 @@
       if (b.tokens) rows.push(limitRow(t("limit_member_tokens", m.member), b.tokens.used, b.tokens.limit, b.tokens.raised, false));
     }
     box.append(el("h3", { text: t("costLimits") }), el("table", { class: "grid" },
-      th(["colLimit", "colUsed", "colLimitValue", "colNote"]), el("tbody", null, rows)),
-    el("p", { class: "muted small", text: t("limitsNote") }));
+      th(["colLimit", "colUsed", "colLimitValue", "colNote"]), el("tbody", null, rows)));
   }
 
   // -- team and settings -----------------------------------------------------
@@ -3856,10 +3942,10 @@
       app.draftText = s.ok ? JSON.stringify(s.raw, null, 2) : (s.text || "");
       app.settingsMode = s.ok ? app.settingsMode : "json";
     }
-    box.replaceChildren(el("h2", { text: t("teamSettings") }),
-      el("p", { class: "muted small", text: t("settingsFile", s.settings_file) }),
-      el("p", { class: "small", text: t("runsKeepConfig") }),
-      el("p", { class: "muted small", text: t("backupsNote", s.keep_backups, s.backups.length) }));
+    const head = el("div", { class: "settings-head" }, el("h2", { text: t("teamSettings") }));
+    head.dataset.settingsFile = s.settings_file || "";
+    box.replaceChildren(head);
+    if (!s.ok) box.append(el("div", { class: "settings-meta muted small", text: t("settingsFile", s.settings_file) }));
     if (s.backups.length) {
       box.append(el("details", { class: "long" }, el("summary", { text: t("backupsList", s.backups.length) }),
         pre(s.backups.join("\n"))));
@@ -3942,7 +4028,7 @@
         const plan = await api("POST", "/api/settings/preview", { settings: obj });
         await confirmSave(obj, plan, null, showError);
       } catch (e) {
-        showError(e.message);
+        showError(e.body && e.body.code === "unchanged" ? t("settingsUnchanged") : e.message);
       }
       app.reviewBusy = false;
       updateReview();
@@ -3957,7 +4043,8 @@
       app.settingsNote = null;
       renderSettings();
     });
-    box.append(el("div", { class: "actions" }, modeBtn), editor, errorBox,
+    if (s.exists && s.ok) head.append(modeBtn);
+    box.append(editor, errorBox,
       el("div", { class: "actions" }, review, discard), reviewNote);
     updateReview();
     if (s.ok) renderTeamInfo(box, s);
@@ -4018,16 +4105,11 @@
     return o;
   }
 
-  // The label of a field of the settings form: the field's name in the
-  // page's words, then the key it edits in the settings file (L.fieldKey) in
-  // small grey type, also given as the label's tooltip. When the label only
-  // repeats the key ("Name" for "name", L.labelRepeatsKey), the small key is
-  // left out and only the tooltip gives it.
+  // The label of a field of the settings form: plain localized label only,
+  // with the underlying settings key stored on data-field-key for debugging.
   function fieldLabel(label, path) {
     const key = L.fieldKey(path);
-    const small = !L.labelRepeatsKey(label, key);
-    return el("span", { class: "field-label", title: t("fieldKeyTitle", key) }, label,
-      small ? " " : null, small ? el("code", { class: "field-key", text: key }) : null);
+    return el("span", { class: "field-label", "data-field-key": key }, label);
   }
 
   // One field of the form, bound to a place in the draft. A number that
@@ -4236,8 +4318,7 @@
         saved: () => ({ adapter: savedDispatcher(), value: raw.dispatcher_model }) }),
       choiceField(t("fDispatcherEffort"), d, ["dispatcher_effort"], { key: "dispatcher_effort",
         adapter: dispatcherAdapter, kind: "efforts", blank: t("notSetDefault", t("fromMember")),
-        saved: () => ({ adapter: savedDispatcher(), value: raw.dispatcher_effort }) })),
-    el("p", { class: "muted small", text: t("dispatcherListNote") }));
+        saved: () => ({ adapter: savedDispatcher(), value: raw.dispatcher_effort }) })));
 
     box.append(el("h3", { text: t("setMembers") }));
     members.forEach((m, i) => {
@@ -4280,7 +4361,7 @@
         el("div", { class: "actions" }, remove)));
     });
     // "New member:" stands before both boxes, so each has a name of its own.
-    const newId = el("input", { type: "text", spellcheck: "false", autocomplete: "off", placeholder: "id",
+    const newId = el("input", { type: "text", spellcheck: "false", autocomplete: "off", placeholder: t("fId"),
       "aria-label": t("addMemberIdLabel") });
     const newAdapter = el("select", { "aria-label": t("addMemberAdapterLabel") },
       adapterNames.map((a) => el("option", { value: a, text: a })));
@@ -4427,7 +4508,10 @@
     drawLists();
     const result = el("div", { class: "checks" });
     const check = button(t("checkMembers"), "", () => loadChecks("fresh", result, check));
-    box.append(el("h3", { text: t("setTools") }), el("p", { class: "muted small", text: t("askModelsHint") }),
+    box.append(el("h3", { text: t("setTools") }),
+      el("details", { class: "inline-help" },
+        el("summary", { text: t("toolsHelpToggle") }),
+        el("p", { class: "muted small", text: t("askModelsHint") })),
       modelsBox, el("div", { class: "actions" }, ask, check), result);
     // The team page never checks by itself: it shows the answer there is
     // (this page's, else the one the server kept) and the button.
@@ -4508,7 +4592,11 @@
     // The DOM's replaceChildren writes a null child as the text "null", so
     // the list is left out rather than passed as null.
     const list = ids && ids.length
-      ? [el("ul", { class: "stopped-runs" }, ids.map((id) => el("li", { class: "path", text: id })))] : [];
+      ? [el("ul", { class: "stopped-runs" }, ids.map((id) => {
+        const li = el("li", { text: runDisplayName(id) || t("runFallbackTitle") });
+        li.dataset.runId = id;
+        return li;
+      }))] : [];
     view().replaceChildren(el("h2", { text: t("serverStoppedTitle") }), el("p", { text }), ...list,
       el("p", { class: "muted small", text: t("serverStoppedHint") }));
   }
@@ -4581,6 +4669,24 @@
   }
 
   function main() {
+    window.crewdeskDebug = () => ({
+      runId: app.run ? app.run.id : null,
+      workdir: app.run && app.run.state ? app.run.state.workdir : null,
+      settingsFile: (app.sfile && app.sfile.settings_file) || (app.settings && app.settings.settings_file) || null,
+      config: app.run ? app.run.debugConfig || null : null,
+      projectRecord: app.run ? app.run.debugProjectRecord || null : null,
+      kept: app.run ? app.run.debugKept || null : null,
+      snapshotRefs: app.run && app.run.changes ? app.run.changes.refs || null : null,
+      runs: app.runs.map((r) => ({
+        run_id: r.run_id,
+        name: runName(r.run_id) || null,
+        project_id: r.project_id || null,
+        workdir: r.workdir || null,
+        status: r.status,
+        cost: r.cost || null,
+      })),
+      session: app.session ? { home: app.session.home, version: app.session.version } : null,
+    });
     readToken();
     renderStatic();
     document.getElementById("theme").addEventListener("click", () => {
@@ -4609,7 +4715,17 @@
     document.getElementById("open-settings").addEventListener("click", () => openSettings());
     const stopBtn = document.getElementById("stop-server");
     stopBtn.addEventListener("click", () => stopServer(stopBtn));
+    const notifyMenu = document.getElementById("notify-menu");
+    if (notifyMenu) {
+      document.addEventListener("click", (e) => {
+        if (notifyMenu.open && !notifyMenu.contains(e.target)) notifyMenu.open = false;
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && notifyMenu.open) notifyMenu.open = false;
+      });
+    }
     window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", () => { if (app.run) updateJump(app.run); }, { passive: true });
     watchPresence();
     watchRunsList();
     window.addEventListener("hashchange", () => {

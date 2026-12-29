@@ -146,6 +146,8 @@ class AccessTest(ChangesCostSettingsTestCase):
     def test_the_page_never_uses_the_browsers_own_dialogs(self):
         web = os.path.join(os.path.dirname(server.__file__), "web")
         for name in os.listdir(web):
+            if name.endswith(".png"):
+                continue
             with open(os.path.join(web, name), encoding="utf-8") as f:
                 text = f.read()
             with self.subTest(name=name):

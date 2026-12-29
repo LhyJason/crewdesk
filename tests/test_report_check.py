@@ -1181,14 +1181,14 @@ class PageTest(unittest.TestCase):
             dict(FACT, step="a8", covers=[]),
             dict(FACT, step="a10", no_tool_activity=True),
         ])
-        self.assertEqual(out["zh"]["label"], "引擎按日志记录的审查与测试")
+        self.assertEqual(out["zh"]["label"], "CrewDesk 按日志记录的审查与测试")
         self.assertEqual(out["zh"]["items"], [
             "a4 Review · Cat（cat） · 检查 a2 · 完成",
             "a2 Review · Cat（cat） · 没有检查任何改动 · 完成",
             "a6 Test · Bob（bob） · 检查 a2、a5 · 失败（the tool crashed）",
             "a8 Review · Cat（cat） · 完成",
             "a10 Review · Cat（cat） · 检查 a2 · 完成 · 未观察到读文件或工具调用记录"])
-        self.assertEqual(out["en"]["label"], "Reviews and tests recorded by the engine from the log")
+        self.assertEqual(out["en"]["label"], "Checks recorded by CrewDesk")
         self.assertEqual(out["en"]["items"], [
             "a4 Review · Cat (cat) · checks a2 · finished",
             "a2 Review · Cat (cat) · checked none of the changes · finished",

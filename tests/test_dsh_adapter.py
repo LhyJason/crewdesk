@@ -17,6 +17,7 @@ from crewdesk.adapters.dsh_cli import (
     DshCliAdapter,
     DshTranslator,
     level_patch,
+    permission_preset,
 )
 from crewdesk.protocol import (
     ErrorCategory,
@@ -116,7 +117,11 @@ class DshRunTests(TempDirTestCase):
         self.run_turn(level=Level.READ)
         self.run_turn(level=Level.EDIT)
         read_spec, edit_spec = self.specs
-        self.assertEqual(read_spec.writable, (self.home,))
+        self.assertIn(self.home, read_spec.writable)
+        if sys.platform == "darwin":
+            self.assertEqual(len(read_spec.writable), 2)
+        else:
+            self.assertEqual(read_spec.writable, (self.home,))
         self.assertIn(self.workdir, read_spec.readonly)
         self.assertIn(self.workdir, edit_spec.writable)
         self.assertIn(os.path.join(self.workdir, ".git"), edit_spec.readonly)
@@ -146,16 +151,34 @@ class DshRunTests(TempDirTestCase):
 
 class DshBoxRefusalTests(TempDirTestCase):
     def test_refuses_without_bubblewrap(self):
-        adapter = TestDsh(fake_command("fake_dsh"), key_env=NO_KEY)
-        with mock.patch.object(box, "find_bwrap", return_value=None), \
+        linux_cls = type("LinuxDsh", (DshCliAdapter,), {"VERIFIED_LEVELS": {"linux": tuple(Level)}})
+        adapter = linux_cls(fake_command("fake_dsh"), key_env=NO_KEY)
+        with mock.patch("crewdesk.adapters.dsh_cli.platform_key", return_value="linux"), \
+                mock.patch("crewdesk.adapters.cli.platform_key", return_value="linux"), \
+                mock.patch("crewdesk.adapters.box.sys.platform", "linux"), \
+                mock.patch.object(box, "find_bwrap", return_value=None), \
                 mock.patch.dict(os.environ, {"DSH_HOME": self.tmp}):
-            if sys.platform.startswith("linux"):
-                self.assertEqual(adapter.levels_for(), ())
-                self.assertTrue(any("bubblewrap" in n for n in adapter.capabilities().notes))
+            self.assertEqual(adapter.levels_for(), ())
+            self.assertTrue(any("bubblewrap" in n for n in adapter.capabilities().notes))
             events = list(DshCliAdapter._run(adapter, make_turn(self.workdir)))
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0].category, ErrorCategory.DENIED)
         self.assertIn("bubblewrap", events[0].message)
+
+    def test_refuses_without_sandbox_exec_on_darwin(self):
+        darwin_cls = type("DarwinDsh", (DshCliAdapter,), {"VERIFIED_LEVELS": {"darwin": tuple(Level)}})
+        adapter = darwin_cls(fake_command("fake_dsh"), key_env=NO_KEY)
+        with mock.patch("crewdesk.adapters.dsh_cli.platform_key", return_value="darwin"), \
+                mock.patch("crewdesk.adapters.cli.platform_key", return_value="darwin"), \
+                mock.patch("crewdesk.adapters.box.sys.platform", "darwin"), \
+                mock.patch.object(box, "find_sandbox_exec", return_value=None), \
+                mock.patch.dict(os.environ, {"DSH_HOME": self.tmp}):
+            self.assertEqual(adapter.levels_for("darwin"), ())
+            self.assertTrue(any("sandbox-exec" in n for n in adapter.capabilities("darwin").notes))
+            events = list(DshCliAdapter._run(adapter, make_turn(self.workdir)))
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].category, ErrorCategory.DENIED)
+        self.assertIn("sandbox-exec", events[0].message)
 
     def test_detect_without_key(self):
         found = TestDsh(fake_command("fake_dsh"), key_env=NO_KEY).detect()
@@ -234,6 +257,99 @@ class DshUsageTests(TempDirTestCase):
         # cacheWriteTokens is never used (whether inputTokens counts it is not known).
         events = self.usage({"inputTokens": 500, "outputTokens": 40, "cacheWriteTokens": 30})
         self.assertIsNone(events[0].cache_write_tokens)
+
+
+class DshDarwinSeatbeltTests(TempDirTestCase):
+    def test_real_adapter_declares_darwin_with_seatbelt_box(self):
+        adapter = DshCliAdapter(wrapper=lambda argv, spec: argv)
+        self.assertEqual(adapter.VERIFIED_LEVELS, {
+            "linux": tuple(Level),
+            "darwin": tuple(Level),
+        })
+        self.assertEqual(adapter.supported_levels("darwin"), tuple(Level))
+        self.assertEqual(adapter.supported_levels("win32"), ())
+        notes = " ".join(adapter.notes("darwin"))
+        self.assertIn("sandbox-exec", notes)
+
+    def test_darwin_presets_and_sibling_temp_dir(self):
+        self.assertEqual(permission_preset(Level.CHAT, "darwin"), "read-only")
+        self.assertEqual(permission_preset(Level.READ, "darwin"), "read-only")
+        self.assertEqual(permission_preset(Level.EDIT, "darwin"), "workspace-write")
+        self.assertEqual(permission_preset(Level.RUN, "darwin"), "danger-full-access")
+        self.assertEqual(permission_preset(Level.RUN, "linux"), "workspace-write")
+
+        specs = []
+        home = os.path.join(self.tmp, "dsh-home")
+        os.makedirs(home)
+
+        def wrapper(argv, spec):
+            specs.append(spec)
+            return argv
+
+        adapter = TestDsh(fake_command("fake_dsh"), key_env=NO_KEY, wrapper=wrapper)
+        with mock.patch("crewdesk.adapters.dsh_cli.platform_key", return_value="darwin"), \
+                mock.patch("crewdesk.adapters.cli.platform_key", return_value="darwin"), \
+                mock.patch.dict(os.environ, {"DSH_HOME": home}):
+            launch = adapter.launch(make_turn(self.workdir, level=Level.RUN),
+                                    fake_command("fake_dsh"))
+        try:
+            argv = launch.argv
+            self.assertEqual(argv[argv.index("--permission-mode") + 1], "danger-full-access")
+            self.assertEqual(launch.env["GIT_CONFIG_GLOBAL"], "/dev/null")
+            ptmp = launch.env["TMPDIR"]
+            patch_dir = os.path.dirname(argv[argv.index("--patch") + 1])
+            self.assertIn(ptmp, specs[0].writable)
+            self.assertIn(patch_dir, specs[0].readonly)
+            self.assertNotEqual(ptmp, patch_dir)
+            self.assertFalse(ptmp.startswith(patch_dir + os.sep))
+        finally:
+            for step in launch.cleanup:
+                step()
+
+    @unittest.skipUnless(box.find_sandbox_exec(), "needs macOS with sandbox-exec")
+    def test_fake_dsh_inside_darwin_seatbelt_box(self):
+        home = os.path.join(self.tmp, "dsh-home")
+        os.makedirs(home)
+        git = os.path.join(self.workdir, ".git")
+        os.makedirs(git)
+        project_file = os.path.join(self.workdir, "README.md")
+        with open(project_file, "w", encoding="utf-8") as f:
+            f.write("PROJECT-FILE")
+        marker = os.path.join(os.path.expanduser("~"),
+                              f"crewdesk-dsh-hidden-{secrets.token_hex(4)}")
+        with open(marker, "w", encoding="utf-8") as f:
+            f.write("HOME-MARKER")
+        adapter = TestDsh(fake_command("fake_dsh"), key_env=NO_KEY, exit_timeout=10)
+        try:
+            env = {"FAKE_DSH_SCENARIO": "read", "DSH_HOME": home,
+                   "FAKE_DSH_READ": os.pathsep.join([project_file, marker])}
+            with mock.patch.dict(os.environ, env):
+                for level in Level:
+                    events = list(adapter.run(make_turn(self.workdir, level=level)))
+                    self.assertIsInstance(events[-1], FinalEvent, events)
+                    self.assertIn("PROJECT-FILE", events[-1].text)
+                    self.assertNotIn("HOME-MARKER", events[-1].text)
+                    self.assertIn("unreadable", events[-1].text)
+
+            env_edit = {"FAKE_DSH_SCENARIO": "edit", "DSH_HOME": home}
+            with mock.patch.dict(os.environ, env_edit):
+                events = list(adapter.run(make_turn(self.workdir, level=Level.EDIT)))
+                self.assertIsInstance(events[-1], FinalEvent, events)
+                self.assertTrue(os.path.exists(os.path.join(self.workdir, "out.txt")))
+                os.remove(os.path.join(self.workdir, "out.txt"))
+
+                events = list(adapter.run(make_turn(self.workdir, level=Level.RUN)))
+                self.assertIsInstance(events[-1], FinalEvent, events)
+                self.assertTrue(os.path.exists(os.path.join(self.workdir, "out.txt")))
+                os.remove(os.path.join(self.workdir, "out.txt"))
+
+                for level in (Level.CHAT, Level.READ):
+                    events = list(adapter.run(make_turn(self.workdir, level=level)))
+                    self.assertFalse(os.path.exists(os.path.join(self.workdir, "out.txt")), level)
+            self.assertEqual(adapter.last_process.argv[0], box.find_sandbox_exec())
+        finally:
+            if os.path.exists(marker):
+                os.remove(marker)
 
 
 if __name__ == "__main__":

@@ -323,7 +323,7 @@ class Adapter:
 | codex-cli | 订阅登录（ChatGPT）或 API key | `read`、`run` | `codex exec --json`；整个 CLI 关在 bubblewrap 盒子里（同 dsh），只绑回项目、`$CODEX_HOME` 和它自己的程序文件；每次都带 `--ignore-user-config`、`--ignore-rules`、`approval_policy="never"`；`read` 是 `--sandbox read-only`（命令能跑但写不了），`run` 是 `workspace-write` 加关掉命令的联网，盒子让 `.git` 只读。`chat`、`edit` 不提供：没有能用的关掉它 shell 工具的开关。默认关掉使用统计、反馈上传、OpenTelemetry 导出和启动时检查更新（6 个 `-c` 键）。项目里已有 `.codex` 文件夹时拒绝启动（空文件夹除外：Codex 的沙箱在 run 档执行命令时在项目里建空的 `.codex`、`.agents`、`.aws`，被打断时留下；CrewDesk 只删本轮新出现的、空的、不是符号链接的，以及启动时遇到的空 `.codex`，并且只在没有别的 CrewDesk Codex 轮次在这个项目里运行时，见 CLI-NOTES-zh）；出现 MCP 工具调用就停。模型列表先用 `codex debug models` 按登录的账号问（联网），只取 `visibility` 为 `list` 的；问不到、或给回的正是随包目录时，退回 `codex debug models --bundled`（程序自带的目录，不联网），并注明没按账号核对；强度是 low、medium、high、xhigh |
 | openai-compatible | API key | `chat` | DeepSeek、通义、Kimi、智谱、豆包等走同一个适配器，只是地址、模型名和 key 的环境变量名不同；key 每次运行时读取。这类成员读不到项目文件，也不会自动拿到差异：它看到的只有派工说明，和调度者在 `attach` 里点名附上的之前几步的回复全文。只对照 DeepSeek 实测过 |
 
-原生 Windows 上四个 CLI 适配器一个档位都不声明；macOS 上也不声明（没有验证）。
+原生 Windows 上四个 CLI 适配器一个档位都不声明；macOS（27.2 arm64 实测）上 `agy-cli`（4 档）、`dsh-cli`（4 档，走 CrewDesk 外置单层 `sandbox-exec` Seatbelt 盒子）和 `codex-cli`（`read`、`run`，走 Codex 原生 Seatbelt 权限配置并设 `GIT_CONFIG_GLOBAL=/dev/null`）已声明，`claude-cli` 暂未验证。
 
 ## 8. 权限与平台
 
@@ -340,11 +340,11 @@ class Adapter:
 
 `run` 档的联网：claude、agy、codex 的命令不能联网，dsh 的命令能联网。`run` 档写 `.git`：只有 claude 的命令能写，所以只有它能在 `run` 档里 `git add`、`git commit`。
 
-**平台**：各档位只在 Linux / WSL2 上实测并声明。别的平台要在真实工具上实测通过后才声明。
+**平台**：各档位只在真实工具上实测通过的平台声明（Linux / WSL2 支持四家 CLI；macOS arm64 支持 `agy-cli`、`dsh-cli`、`codex-cli`）。
 
 **Windows**：原生 Windows 上，Claude Code 和 Antigravity 都没有命令沙箱，`run` 档无法安全提供；CrewDesk 的 bubblewrap 盒子也只在 Linux 上有。处理方式很直接：在 WSL2 里安装和运行 CrewDesk，用 Windows 的浏览器打开网页（第 12 节的 Windows 启动器把这件事做成了双击）。不做自动检测和切换。原生 Windows 上能做到哪一档还没实测，目前一个档位都不声明。
 
-**macOS**：各工具有系统自带的沙箱，但没有验证过，目前不声明任何档位。
+**macOS**：macOS 的 Seatbelt（`sandbox-exec`）不能带真实 `deny` 规则嵌套（内层会报退出码 71）。在 macOS 27.2 arm64 上，`agy-cli`（4 档，针对 `/tmp` → `/private/tmp` 同时写入字面与解析后路径）、`dsh-cli`（4 档，走 CrewDesk 单层外置 `sandbox-exec` 盒子，`run` 档传 `--permission-mode danger-full-access` 避免嵌套）和 `codex-cli`（`read`、`run`，走 Codex 原生 Seatbelt `[permissions]` 配置，禁读 `/Users` 和 `/Volumes`、`.git` 只读、断网、设 `GIT_CONFIG_GLOBAL=/dev/null`）均已真机实测通过。`claude-cli`、Intel Mac 和 macOS 上的 `openai-compatible` 真实请求尚未验证。
 
 ## 9. 工作区安全：快照与撤销
 
@@ -634,7 +634,7 @@ crewdesk snapshots 任务id --remove [--yes]           # 删掉一个任务的�
 - 以 PyPI 包 `crewdesk` 发布，用 `pipx install crewdesk` 或 `uvx crewdesk` 安装和运行。网页和 Windows 启动器都在包里。
 - 不需要代码签名，不做自动更新。
 - 不捆绑任何厂商的命令行工具，由用户自行安装和登录；`crewdesk check` 检查每个成员的工具装了没有、登录了没有、能用哪些档位。
-- 平台：Linux 和 WSL2。原生 Windows 请在 WSL2 里运行（Windows 一侧用启动器开网页）；macOS 没有验证。
+- 平台：Linux / WSL2 和 macOS arm64（`agy-cli`、`dsh-cli`、`codex-cli`；`claude-cli` 尚未在 macOS 实测）。原生 Windows 请在 WSL2 里运行（Windows 一侧用启动器开网页）。
 
 ## 15. 现状与验证范围
 
@@ -647,7 +647,7 @@ crewdesk snapshots 任务id --remove [--yes]           # 删掉一个任务的�
 | openai-compatible | 对照 DeepSeek 实测 |
 | 调度循环、守卫、快照和撤销、消息框和模式、项目记录 | 单元测试覆盖；用真实成员在网页和命令行里跑过多次完整任务 |
 | 原生 Windows 上的成员 | 不声明任何档位 |
-| macOS | 没有验证，不声明任何档位 |
+| macOS（arm64） | 已在 macOS 27.2（arm64）实测：`agy-cli` 1.6.4（4 档）、`dsh-cli` 0.4.0-rc.1（4 档，外置 Seatbelt 盒子）、`codex-cli` 0.180.0（`read`/`run`，原生 Seatbelt + `GIT_CONFIG_GLOBAL=/dev/null`）。`claude-cli`、Intel Mac 和 macOS 上 `openai-compatible` 真实请求尚未验证 |
 | Python 版本 | 要求 3.10 及以上；全套测试在 WSL2 上用 3.10、3.11 和 3.12 都跑过，在 Windows 上用 3.12 跑过（3.10 上读 `pyproject.toml` 的 6 个测试会跳过，因为 `tomllib` 从 3.11 才有） |
 | 断网识别 | 只有 dsh 的报错在真机断网时见过，其余按文档推断 |
 | 各家 CLI 登录失效、额度用尽时的真实输出 | 没碰到，只在假 CLI 上测了映射 |

@@ -245,8 +245,22 @@ class AgyDetectTests(unittest.TestCase):
     def test_levels_only_where_verified(self):
         adapter = AgyCliAdapter()
         self.assertEqual(adapter.levels_for("linux"), tuple(Level))
+        self.assertEqual(adapter.levels_for("darwin"), tuple(Level))
         self.assertEqual(adapter.levels_for("win32"), ())
-        self.assertEqual(adapter.levels_for("darwin"), ())
+
+    @unittest.skipIf(os.name == "nt", "symbolic links need extra rights on Windows")
+    def test_relative_to_handles_symlinked_workdir(self):
+        import tempfile
+        from crewdesk.adapters.cli import relative_to
+        with tempfile.TemporaryDirectory() as base:
+            real_dir = os.path.realpath(os.path.join(base, "real-proj"))
+            os.makedirs(real_dir)
+            outside = os.path.join(base, "outside.txt")
+            link_dir = os.path.join(base, "link-proj")
+            os.symlink(real_dir, link_dir)
+            self.assertEqual(relative_to(os.path.join(real_dir, "README.md"), link_dir),
+                             "README.md")
+            self.assertEqual(relative_to(outside, link_dir), outside)
 
     def test_account_verification_error_is_auth(self):
         from crewdesk.adapters.cli import classify_error

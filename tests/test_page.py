@@ -234,7 +234,7 @@ class TextTest(unittest.TestCase):
         self.assertRegex(app, r'el\("textarea", \{ class: "json",[^}]*"aria-label": t\("settingsJsonLabel"\), '
                               r'"aria-describedby": "settings-json-hint" \}')
         self.assertIn('el("p", { id: "settings-json-hint", class: "muted small", text: t("jsonHint") })', app)
-        self.assertRegex(app, r'placeholder: "id",\s*"aria-label": t\("addMemberIdLabel"\) \}')
+        self.assertRegex(app, r'placeholder: t\("fId"\),\s*"aria-label": t\("addMemberIdLabel"\) \}')
         self.assertIn('el("select", { "aria-label": t("addMemberAdapterLabel") }', app)
         self.assertEqual(text_of("en", "settingsJsonLabel"), "Settings file (JSON)")
         self.assertEqual(text_of("zh", "settingsJsonLabel"), "设置文件（JSON）")
@@ -747,8 +747,14 @@ class LaunchPageTest(unittest.TestCase):
         css = web_text("style.css")
         # The message box is tall enough for its placeholder.
         self.assertRegex(css, r"textarea\.message-text \{[^}]*min-height: 7\.5em")
-        # A run's cost in the side bar wraps instead of being cut off.
-        self.assertIn('cost ? el("span", { class: "run-cost", text: cost }) : null', app)
+        # A run's short API cost sits on the status row; id lives on dataset and
+        # in the internal debug channel instead of visible UI or tooltip.
+        row_fn = function_of(app, "runRow")
+        self.assertIn('shortCost ? el("span", { class: "run-cost", text: shortCost }) : null', row_fn)
+        self.assertIn("runCostShort(r.cost)", row_fn)
+        self.assertIn("item.btn.dataset.runId = id;", row_fn)
+        self.assertNotIn('class: "run-id"', row_fn)
+        self.assertIn("[name && r.request ? r.request : null, cost || null]", row_fn)
         rule = re.search(r"\.run-cost \{([^}]*)\}", css).group(1)
         self.assertNotIn("nowrap", rule)
         self.assertNotIn("ellipsis", rule)
@@ -981,7 +987,8 @@ class LaunchPageTest(unittest.TestCase):
         self.assertGreaterEqual(float(widths["col-notes"]), 16)
         self.assertGreaterEqual(float(widths["col-efforts"]), 5)
         self.assertNotIn("col-efforts { overflow-wrap: anywhere; }", css)
-        self.assertIn("table.tools .col-notes, table.tools .col-source, table.tools .col-models { overflow-wrap: anywhere; }", css)
+        self.assertIn("table.tools .col-notes, table.tools .col-models { overflow-wrap: anywhere; }", css)
+        self.assertNotRegex(css, r"\.col-source[^{]*\{[^}]*overflow-wrap:\s*anywhere")
 
     def test_the_limit_columns_of_the_tools_table_come_before_the_notes(self):
         # The four limit columns are moved before the notes, so a
@@ -1301,9 +1308,8 @@ class DisplayValueTest(unittest.TestCase):
         app = web_text("app.js")
         label = function_of(app, "fieldLabel")
         self.assertIn("L.fieldKey(path)", label)
-        self.assertIn('title: t("fieldKeyTitle", key)', label)
-        self.assertIn('el("code", { class: "field-key", text: key })', label)
-        self.assertIn("L.labelRepeatsKey(label, key)", label)
+        self.assertIn('"data-field-key": key', label)
+        self.assertNotIn('class: "field-key"', label)
         self.assertIn("fieldLabel(label, path)", function_of(app, "field"))
         self.assertIn("fieldLabel(label, path)", function_of(app, "choiceField"))
         self.assertIn("fieldLabel(label, path)", function_of(app, "readonlyField"))
@@ -1773,6 +1779,128 @@ process.stdout.write(JSON.stringify(res));
         self.assertRegex(css, r"\.form-grid \{[^}]*align-items: end;")
         self.assertIn("scroll-margin-top: 290px;", css)
         self.assertIn("@media (max-height: 760px)", css)
+
+    def test_macos_trial_ui_fixes(self):
+        app = web_text("app.js")
+        css = web_text("style.css")
+        # 1. Composer scoped to timelinePane; un-stuck while a pending card is shown; jump-latest clears sticky composer.
+        self.assertIn('el("section", { class: "timeline-view", role: "tabpanel" }, dom.timeline, dom.pending, dom.composer.box)', app)
+        self.assertIn('dom.timelinePane, dom.changes, dom.cost, dom.kept, dom.jump', app)
+        self.assertIn('classList.toggle("has-pending", !!p)', app)
+        self.assertIn('getComputedStyle(run.dom.composer.box).position === "sticky"', app)
+        self.assertIn(".timeline-view.has-pending .composer", css)
+        self.assertIn("position: static;", css)
+        # 2. Adjacent guard + paused notice folds into one card.
+        self.assertIn('head: notice.querySelector(".sys-head")', app)
+        self.assertIn("if (both && g && g.head)", app)
+        self.assertIn("run.lastGuard = null;", app)
+        # 3. Empty dispatcher bubble on decision_format retry shows a no-decision note.
+        for lang in ("zh", "en"):
+            for key in ("dispatchEndedNoDecision", "dispatchNoDecision"):
+                with self.subTest(lang=lang, key=key):
+                    self.assertTrue(text_of(lang, key).strip())
+        self.assertIn('t("dispatchEndedNoDecision", memberName(ld.member))', app)
+        self.assertIn('t("dispatchNoDecision")', app)
+
+    def test_ui_layer1_de_clutter(self):
+        html = web_text("index.html")
+        app = web_text("app.js")
+        css = web_text("style.css")
+        # 1. Notifications moved from sidebar into top-bar dropdown; stop-server stays in sidebar.
+        header = html.split("<header class=\"top\">", 1)[1].split("</header>", 1)[0]
+        side = html.split("<nav class=\"side\">", 1)[1].split("</nav>", 1)[0]
+        self.assertIn('id="notify-menu"', header)
+        self.assertIn('id="notify"', header)
+        self.assertNotIn('id="notify"', side)
+        self.assertIn('id="stop-server"', side)
+        # 2. New i18n keys exist in both languages.
+        for lang in ("zh", "en"):
+            for key in ("notifyShort", "toolsHelpToggle"):
+                with self.subTest(lang=lang, key=key):
+                    self.assertTrue(text_of(lang, key).strip())
+        # 3. Redundant permanent intros/notes removed or folded.
+        self.assertNotIn('t("homeIntro")', function_of(app, "renderHome"))
+        self.assertNotIn('t("changesIntro")', function_of(app, "renderChanges"))
+        cost_fn = function_of(app, "renderCost")
+        self.assertNotIn('t("costIntro")', cost_fn)
+        self.assertNotIn('t("limitsNote")', cost_fn)
+        self.assertNotIn('t("dispatcherListNote")', function_of(app, "renderSettingsForm"))
+        team_info = function_of(app, "renderTeamInfo")
+        self.assertIn('class: "inline-help"', team_info)
+        self.assertIn('t("askModelsHint")', team_info)
+        # 4. Tags reserved for exceptions; routine meta uses plain metaItem.
+        end_tags = function_of(app, "endTags")
+        self.assertIn('if (v.status !== "ok")', end_tags)
+        self.assertIn("metaItem(", end_tags)
+        self.assertNotIn('t("dispatcherBadge")', app[app.index('case "dispatch_start":'):app.index('case "work_start":')])
+        # 5. Drop non-overlay shadows and flatten nested borders.
+        for sel in (r"\.final \{[^}]*\}", r"\.pending-bar \{[^}]*\}", r"\.pending, \.pending\.ask \{[^}]*\}"):
+            m = re.search(sel, css)
+            self.assertIsNotNone(m, sel)
+            self.assertNotIn("box-shadow", m.group(0), sel)
+        self.assertRegex(css, r"\.brief-box \{[^}]*border: none;")
+        self.assertRegex(css, r"\.meta-details\[open\] \{[^}]*border: none;")
+        # 6. Ended runs hide duplicate bottom composer; jump-latest clears sticky composer;
+        #    question fieldsets keep 16px side alignment inside .pending.
+        composer_fn = function_of(app, "renderComposer")
+        self.assertIn("c.box.hidden = !st.dispatch_run || ended;", composer_fn)
+        self.assertIn("updateJump(run);", composer_fn)
+        self.assertIn("window.innerHeight - rect.top", function_of(app, "updateJump"))
+        self.assertRegex(css, r"\.pending fieldset\.question \{[^}]*margin: 12px 16px 6px;")
+        # 7. Compact 2-row sticky run header (Option B); no visible run_id anywhere.
+        view_fn = function_of(app, "renderRunView")
+        self.assertNotIn("dom.runId", view_fn)
+        self.assertNotIn("dom.request", view_fn)
+        self.assertNotIn("dom.meta", view_fn)
+        self.assertIn("run-head-actions", view_fn)
+        self.assertIn("headBar.dataset.runId = run.id;", view_fn)
+        title_fn = function_of(app, "renderRunTitle")
+        self.assertIn('dom.title.dataset.runId = run.id;', title_fn)
+        self.assertNotIn('t("runTitle", run.id)', title_fn)
+        self.assertIn("dom.title.title = tip.join", title_fn)
+        self.assertIn("box.hidden = !box.childNodes.length;", function_of(app, "renderDriver"))
+        # 8. Scheme C: quiet system notices without "engine" label; 1-line team brief;
+        #    project_record debug text hidden; internal window.crewdeskDebug() without token.
+        for lang in ("zh", "en"):
+            for key in ("runFallbackTitle", "teamBrief", "teamBriefSolo", "keptContextLine"):
+                with self.subTest(lang=lang, key=key):
+                    self.assertTrue(text_of(lang, key).strip())
+        sys_fn = function_of(app, "sysNotice")
+        self.assertIn('const hideWho = kind === "engine" || kind === "end";', sys_fn)
+        self.assertIn("sys-inline", sys_fn)
+        cfg_block = app[app.index('case "config":'):app.index('case "project_record":')]
+        rec_block = app[app.index('case "project_record":'):app.index('case "dispatch_start":')]
+        self.assertIn("run.debugConfig = v;", cfg_block)
+        self.assertIn('t("teamBrief"', cfg_block)
+        self.assertIn("run.debugProjectRecord = v;", rec_block)
+        self.assertIn('t("keptContextLine"', rec_block)
+        self.assertNotIn("v.text", rec_block)
+        dbg_block = app[app.index("window.crewdeskDebug ="):app.index("readToken();")]
+        self.assertNotIn("app.token", dbg_block)
+        for field in ("settingsFile:", "kept:", "snapshotRefs:"):
+            self.assertIn(field, dbg_block)
+        # 9. Option A settings header & site-wide removal of raw run_id/refs/var names.
+        settings_fn = function_of(app, "renderSettings")
+        self.assertIn("settings-head", settings_fn)
+        self.assertIn("head.dataset.settingsFile = s.settings_file", settings_fn)
+        self.assertIn("if (s.exists && s.ok) head.append(modeBtn);", settings_fn)
+        self.assertIn("if (!s.ok) box.append(", settings_fn)
+        self.assertNotIn('t("refsCount", r.count, run.id)', app)
+        self.assertNotIn("refs/crewdesk/", text_of("zh", "refsCount") + text_of("en", "refsCount"))
+        self.assertNotIn('t("keptFrom", k.run_id', function_of(app, "keptItem"))
+        self.assertIn("item.dataset.runId = k.run_id;", function_of(app, "keptItem"))
+        self.assertNotIn("checks=true", text_of("zh", "reviewNoRoleHint") + text_of("en", "reviewNoRoleHint"))
+        self.assertNotIn("extra_models", text_of("zh", "srcConfigured") + text_of("en", "srcConfigured"))
+        for lang in ("zh", "en"):
+            for key in ("keptFromShort", "keptFromMemberOnly", "settingsUnchanged"):
+                with self.subTest(lang=lang, key=key):
+                    self.assertTrue(text_of(lang, key).strip())
+        # 10. Windows Chrome UI polish: compact cost tab label with full tooltip;
+        #     localized unchanged-settings preview error.
+        badges_fn = function_of(app, "updateTabBadges")
+        self.assertIn("runCostShort(row.cost)", badges_fn)
+        self.assertIn("dom.tabBtns.cost.title = fullCost;", badges_fn)
+        self.assertIn('e.body && e.body.code === "unchanged" ? t("settingsUnchanged") : e.message', app)
 
 
 if __name__ == "__main__":

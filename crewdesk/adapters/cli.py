@@ -95,7 +95,12 @@ def classify_error(text: str) -> ErrorCategory:
 
 
 def relative_to(path: str, workdir: str) -> str:
-    """``path`` relative to ``workdir`` when it lies inside it, else unchanged."""
+    """``path`` relative to ``workdir`` when it lies inside it, else unchanged.
+
+    When ``workdir`` goes through a symbolic link (for example ``/tmp`` on
+    macOS) and the tool reports the resolved path, compare resolved paths as a
+    fallback.
+    """
     if not path:
         return path
     full = path if os.path.isabs(path) else os.path.join(workdir, path)
@@ -104,7 +109,13 @@ def relative_to(path: str, workdir: str) -> str:
     except ValueError:  # different drives on Windows
         return path
     if rel == os.pardir or rel.startswith(os.pardir + os.sep):
-        return path
+        try:
+            real_rel = os.path.relpath(os.path.realpath(full), os.path.realpath(workdir))
+        except ValueError:
+            return path
+        if real_rel == os.pardir or real_rel.startswith(os.pardir + os.sep):
+            return path
+        return real_rel.replace(os.sep, "/")
     return rel.replace(os.sep, "/")
 
 

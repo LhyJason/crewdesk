@@ -5,7 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <title>CrewDesk</title>
-<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.png" type="image/png" sizes="256x256">
+<link rel="apple-touch-icon" href="/favicon.png">
 <link rel="stylesheet" href="/style.css">
 <script src="/i18n.js" defer></script>
 <script src="/logic.js" defer></script>
@@ -23,6 +24,10 @@
   </span>
   <span id="conn" class="conn"></span>
   <span class="spacer"></span>
+  <details id="notify-menu" class="notify-menu">
+    <summary id="notify-toggle" class="ghost-btn"></summary>
+    <section id="notify" class="notify-panel"></section>
+  </details>
   <button id="theme" type="button" class="ghost-btn"></button>
   <button id="lang" type="button" class="ghost-btn"></button>
 </header>
@@ -40,7 +45,6 @@
     <ul id="runs" class="runs"></ul>
     <p id="runs-empty" class="muted" data-i18n="noRuns" hidden></p>
     <p id="runs-total" class="muted small" hidden></p>
-    <section id="notify" class="notify"></section>
     <section class="server-box">
       <button id="stop-server" type="button" class="danger small-btn" data-i18n="stopServer"></button>
       <p id="server-error" class="error small" role="alert" hidden></p>

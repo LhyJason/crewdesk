@@ -4,7 +4,7 @@ Put the AI coding CLIs you already use into one group: an AI dispatcher divides 
 
 [中文说明](https://github.com/LhyJason/crewdesk/blob/main/README-zh.md)
 
-> **0.1.2 is an early preview.** It has been verified only on Linux / WSL2. Expect rough edges, and read "Platform support" and "Security, privacy and credentials" below before you start.
+> **0.1.3 is an early preview.** Verified on Linux / WSL2 and macOS (Apple Silicon, for `agy-cli`, `dsh-cli` and `codex-cli`). Expect rough edges, and read "Platform support" and "Security, privacy and credentials" below before you start.
 
 ## What it is
 
@@ -15,21 +15,21 @@ Put the AI coding CLIs you already use into one group: an AI dispatcher divides 
 - **Hidden git snapshots and step-by-step undo.** Before and after every step that may change files, CrewDesk records the project folder in the project's own `.git`, under hidden refs (`refs/crewdesk/...`). Your branches, index and commits are not touched. You can see what each step changed, undo one step alone, go back to before a step, and undo an undo. CrewDesk never commits or pushes for you.
 - **Project record and kept replies.** When a new run starts, the dispatcher sees what earlier runs in the same project did. A member's full reply (a plan, a spec) can be kept under a name and attached word for word in later runs.
 - **Several ways to work.** *Normal*: the dispatcher decides. *`@name`*: a message goes straight to that member, read-only by default. *Race*: two or more members each make their own version from the same starting point, one after another; another member compares them, and you pick one (or none), which is put back. *Split*: the dispatcher proposes who does which part (or you write the parts), and after you approve, the parts are done one by one. *Debate*: members argue for, against or neutral in two read-only rounds, and the dispatcher gives a verdict.
-- **A local web page and a command line.** `crewdesk serve` runs a chat-group web page that only this computer can reach: light, dark, and system theme switching, merged dispatcher bubbles with expandable details, sticky pending-decision jump bar, quick `@member` chips, changes and undo, cost, kept replies, and team settings. If the package is upgraded while a server is running, the page and Windows launcher warn you instead of silently reusing stale assets, and launching again focuses the existing app window. The page's own text is in English and Chinese, with localized explanations above engine snapshot/undo notes. `crewdesk run` does the same in a terminal.
+- **A local web page and a command line.** `crewdesk serve` runs a chat-group web page that only this computer can reach: light, dark, and system theme switching, a top-bar alerts dropdown, a compact 2-row sticky run header, streamlined sidebar task cards without raw IDs or JSON key names in the interface, merged dispatcher bubbles with expandable details, sticky pending-decision jump bar, quick `@member` chips, changes and undo, cost, kept replies, and team settings. If the package is upgraded while a server is running, the page and Windows launcher warn you instead of silently reusing stale assets, and launching again focuses the existing app window. The page's own text is in English and Chinese, with localized explanations above engine snapshot/undo notes. `crewdesk run` does the same in a terminal.
 - **Standard library only.** The backend is plain Python with no third-party dependencies, and the page needs no build step.
 
 ## Platform support
 
 - **Linux and WSL2: verified.** Every permission level CrewDesk offers was measured on the real tools in WSL2 (Ubuntu 24.04).
 - **Native Windows: use WSL2.** CrewDesk itself starts on native Windows, but none of the CLI adapters declares a permission level there, so those members cannot work. Install and run CrewDesk inside WSL2 for everything to work; the desktop shortcut described below opens it from Windows.
-- **macOS: not verified.** No CLI adapter declares a level there.
+- **macOS (arm64): verified for `agy-cli`, `dsh-cli` and `codex-cli`.** On macOS 27.2 (Apple Silicon), `agy-cli` (all 4 levels), `dsh-cli` (all 4 levels, inside CrewDesk's outer Seatbelt `sandbox-exec` box) and `codex-cli` (`read` and `run`, using Codex's own Seatbelt permissions profile) passed real smoke tests. `claude-cli` is not yet verified on macOS and declares no level there; Intel Macs and real `openai-compatible` requests on macOS are not yet verified.
 - **Python 3.10 or later**, as declared by the package. The full test suite has been run on Python 3.10, 3.11 and 3.12 on Linux (WSL2, Ubuntu 24.04), and on Python 3.12 on Windows.
 
 ## Before you start
 
 - `git`. A run needs the project to be a git repository; when it is not, CrewDesk offers to run `git init`.
 - The official CLIs you want as members, installed and signed in by you (or with your API key in an environment variable). See "Members and what they can do" below.
-- `bubblewrap` (`bwrap`) for `dsh-cli` and `codex-cli`: CrewDesk runs those two tools inside its own bubblewrap box and refuses to run them without it (on Debian or Ubuntu: `sudo apt install bubblewrap`).
+- `bubblewrap` (`bwrap`) on Linux / WSL2 for `dsh-cli` and `codex-cli`: CrewDesk runs those two tools inside its own bubblewrap box and refuses to run them without it (on Debian or Ubuntu: `sudo apt install bubblewrap`). On macOS, `dsh-cli` uses CrewDesk's outer Seatbelt (`sandbox-exec`) box and `codex-cli` uses Codex's own Seatbelt permissions profile, so `bwrap` is not needed there.
 - DeepSeek Harness needs Node.js 24.9 or later and its key in `DEEPSEEK_API_KEY`.
 - The `run` level of `claude-cli` turns on Claude Code's own sandbox and fails when that sandbox is not available; see Claude Code's documentation for what it needs on Linux.
 
@@ -157,10 +157,10 @@ An adapter declares only the levels it was measured to enforce. Asking for a lev
 
 Notes:
 
-- The levels were measured on Claude Code 2.1.337, Antigravity CLI 1.5.25, DeepSeek Harness 0.2.2-rc.5 and Codex CLI 0.177.4. `openai-compatible` was tried against DeepSeek's API only. Other versions may behave differently.
-- On native Windows the four CLI adapters declare no level.
+- The levels on Linux / WSL2 were measured on Claude Code 2.1.337, Antigravity CLI 1.5.25, DeepSeek Harness 0.2.2-rc.5 and Codex CLI 0.177.4. The levels on macOS 27.2 (arm64) were measured on Antigravity CLI 1.6.4 (4 levels), DeepSeek Harness 0.4.0-rc.1 (4 levels) and Codex CLI 0.180.0 (`read`, `run`); `claude-cli` is not yet verified on macOS. `openai-compatible` was tried against DeepSeek's API on WSL only. Other versions may behave differently.
+- On native Windows the four CLI adapters declare no level. On macOS, `claude-cli` declares no level yet.
 - `codex-cli` offers no `chat` or `edit` level: there is no working way to turn off its shell tool.
-- `dsh-cli` and `codex-cli` always run inside CrewDesk's bubblewrap box: your own folders (home, `/mnt`, `/media` and so on) are hidden except the project and the tool's own state, and the project's `.git` is read-only.
+- `dsh-cli` and `codex-cli` always run inside a sandbox box: on Linux / WSL2, CrewDesk's bubblewrap box hides your own folders (home, `/mnt`, `/media` and so on) except the project and the tool's own state, and keeps the project's `.git` read-only. On macOS, `dsh-cli` runs inside CrewDesk's single-layer Seatbelt (`sandbox-exec`) box (hiding `/Users` and `/Volumes`, keeping `.git` read-only) and `codex-cli` runs with Codex's native Seatbelt permissions profile (denying `/Users` and `/Volumes`, keeping `.git` read-only, network disabled, `GIT_CONFIG_GLOBAL=/dev/null`).
 - `agy-cli` cannot read files outside the project: headless, such a read needs approval, and that ends its turn.
 - An `openai-compatible` member has no tools and cannot read the project. It sees only its brief, which can include earlier replies that the dispatcher attaches in full.
 - Members billed by subscription count as 0 in the dollar budget; their steps and tokens are still counted.

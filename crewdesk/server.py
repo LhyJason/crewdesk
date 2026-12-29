@@ -330,12 +330,13 @@ def _disk_version(init_path: Optional[str] = None) -> Optional[str]:
     except OSError:
         return None
     return match.group(1) if match else None
-_STATIC_NAME = re.compile(r"^[A-Za-z0-9_-]+\.(?:html|js|css|svg)$")
+_STATIC_NAME = re.compile(r"^[A-Za-z0-9_-]+\.(?:html|js|css|svg|png)$")
 _CONTENT_TYPES = {
     "html": "text/html; charset=utf-8",
     "js": "text/javascript; charset=utf-8",
     "css": "text/css; charset=utf-8",
     "svg": "image/svg+xml",
+    "png": "image/png",
 }
 SECURITY_HEADERS = (
     ("Content-Security-Policy",

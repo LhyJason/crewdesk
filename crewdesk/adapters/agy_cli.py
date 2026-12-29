@@ -169,7 +169,10 @@ class AgyCliAdapter(CliAdapter):
     id = "agy-cli"
     executable = "agy"
     display_name = "Antigravity CLI"
-    VERIFIED_LEVELS = {"linux": (Level.CHAT, Level.READ, Level.EDIT, Level.RUN)}
+    VERIFIED_LEVELS = {
+        "linux": (Level.CHAT, Level.READ, Level.EDIT, Level.RUN),
+        "darwin": (Level.CHAT, Level.READ, Level.EDIT, Level.RUN),
+    }
     EFFORTS = ("low", "medium", "high", "xhigh", "max")
     # docs/CLI-NOTES-zh.md (measured on 1.5.25): at the run level curl got
     # 000 (network blocked) and commands could not write .git ("Read-only

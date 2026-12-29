@@ -618,7 +618,10 @@ class CodexCliAdapter(CliAdapter):
     # Linux, by the real smoke test on 2026-12-14 (WSL, codex-cli
     # 0.177.4, gpt-6-luna, effort medium; see the module docstring). Native
     # Windows declares nothing (no box; levels_for also says so).
-    VERIFIED_LEVELS: Dict[str, Tuple[Level, ...]] = {"linux": (Level.READ, Level.RUN)}
+    VERIFIED_LEVELS: Dict[str, Tuple[Level, ...]] = {
+        "linux": (Level.READ, Level.RUN),
+        "darwin": (Level.READ, Level.RUN),
+    }
     # model_reasoning_effort values (the help only names the key). Only
     # "medium" has run on a real model (2026-12-14). The bundled model catalog
     # of 0.177.4 lists efforts per model: low, medium, high and xhigh for every
@@ -792,22 +795,35 @@ class CodexCliAdapter(CliAdapter):
 
     def notes(self, platform: Optional[str] = None) -> Tuple[str, ...]:
         key = platform_key(platform)
-        notes = ["read and run verified on a real model on Linux (codex-cli 0.177.4): "
-                 "read = sandbox read-only, run = sandbox workspace-write",
-                 "chat and edit are not offered: Codex has no switch that turns off its shell "
-                 "tool (--disable shell_tool --disable unified_exec left 0.177.4 without a "
-                 "reply)"]
-        if key == "win32":
-            notes.append("no level on native Windows; use Linux or WSL")
-        elif not super().levels_for(platform):
-            notes.append(f"no level of {self.display_name} has been verified on {key}; "
-                         "use Linux or WSL")
-        elif not self.levels_for(platform):
-            notes.append("bubblewrap (bwrap) is required and was not found")
+        if key == "darwin":
+            notes = [
+                "read and run verified on a real model on macOS (codex-cli 0.180.0): "
+                "Codex's Seatbelt permissions profile (read-only / workspace-write) with "
+                "/Users and /Volumes denied, .git read-only, network disabled and "
+                "GIT_CONFIG_GLOBAL=/dev/null",
+                "chat and edit are not offered: Codex has no switch that turns off its shell "
+                "tool (--disable shell_tool --disable unified_exec left 0.177.4 without a "
+                "reply)",
+            ]
+        else:
+            notes = ["read and run verified on a real model on Linux (codex-cli 0.177.4): "
+                     "read = sandbox read-only, run = sandbox workspace-write",
+                     "chat and edit are not offered: Codex has no switch that turns off its shell "
+                     "tool (--disable shell_tool --disable unified_exec left 0.177.4 without a "
+                     "reply)"]
+            if key == "win32":
+                notes.append("no level on native Windows; use Linux or WSL")
+            elif not super().levels_for(platform):
+                notes.append(f"no level of {self.display_name} has been verified on {key}; "
+                             "use Linux or WSL")
+            elif not self.levels_for(platform):
+                notes.append("bubblewrap (bwrap) is required and was not found")
+            notes.append(
+                "always runs inside the CrewDesk bubblewrap box; users' folders are hidden "
+                "except the project, Codex's state folder and program files; the project's "
+                ".git is read-only"
+            )
         notes += [
-            "always runs inside the CrewDesk bubblewrap box; users' folders are hidden except "
-            "the project, Codex's state folder and program files; the project's .git is "
-            "read-only",
             "read: commands can run but cannot write anything",
             "run: commands cannot reach the network and cannot write the project's .git, so "
             "git add and git commit fail",
@@ -864,6 +880,10 @@ class CodexCliAdapter(CliAdapter):
     def launch(self, turn: Turn, command: List[str]) -> Launch:
         env = self.child_env()
         if self._uses_darwin_seatbelt():
+            # DARWIN_PERMISSIONS denies reading /Users, which makes git fail
+            # with exit 128 when probing ~/.gitconfig. Point global git config
+            # at /dev/null so git read commands work without opening /Users.
+            env["GIT_CONFIG_GLOBAL"] = "/dev/null"
             return Launch(argv=self.argv(turn, command), env=env, input_text=turn.brief)
         hidden = box.user_data_paths()
         command, program = box.prepare_program(command, hidden, env.get("PATH"))

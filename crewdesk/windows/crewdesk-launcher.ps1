@@ -87,7 +87,7 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy
 
-$LauncherVersion = "0.1.2"
+$LauncherVersion = "0.1.3"
 $Here = $PSScriptRoot
 $AppDir = Join-Path $env:LOCALAPPDATA "crewdesk"
 $TokenFile = Join-Path $AppDir ("serve-" + $Port + ".token")

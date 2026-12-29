@@ -138,7 +138,8 @@ class AccessTest(ServerTestCase):
     def test_static_files_need_no_token_and_have_strict_headers(self):
         for path, ctype in (("/", "text/html"), ("/index.html", "text/html"),
                             ("/app.js", "text/javascript"), ("/i18n.js", "text/javascript"),
-                            ("/style.css", "text/css"), ("/favicon.svg", "image/svg+xml")):
+                            ("/style.css", "text/css"), ("/favicon.svg", "image/svg+xml"),
+                            ("/favicon.png", "image/png")):
             with self.subTest(path=path):
                 status, headers, body = self.c.raw("GET", path, token=False, origin=False)
                 self.assertEqual(status, 200)
@@ -158,7 +159,12 @@ class AccessTest(ServerTestCase):
     def test_the_page_loads_nothing_from_elsewhere_and_has_no_inline_script(self):
         web = os.path.join(os.path.dirname(server.__file__), "web")
         for name in os.listdir(web):
-            with open(os.path.join(web, name), encoding="utf-8") as f:
+            path = os.path.join(web, name)
+            if name.endswith(".png"):
+                with open(path, "rb") as f:
+                    self.assertTrue(f.read(8) == b"\x89PNG\r\n\x1a\n", name)
+                continue
+            with open(path, encoding="utf-8") as f:
                 text = f.read()
             with self.subTest(name=name):
                 self.assertNotRegex(text, r"(?i)\b(?:src|href)\s*=\s*[\"']?(?:https?:)?//")

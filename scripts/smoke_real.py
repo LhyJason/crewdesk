@@ -63,10 +63,7 @@ from crewdesk.protocol import (  # noqa: E402
 # Levels each adapter has written (mapped) but does not declare yet, per
 # (tool, platform_key()). On native Windows codex refuses every level whatever
 # this table says (no box).
-UNVERIFIED_LEVELS: Dict[Tuple[str, str], Tuple[Level, ...]] = {
-    ("agy", "darwin"): tuple(Level),
-    ("codex", "darwin"): (Level.READ, Level.RUN),
-}
+UNVERIFIED_LEVELS: Dict[Tuple[str, str], Tuple[Level, ...]] = {}
 
 
 def unverified_levels(tool: str, platform: Optional[str] = None) -> Tuple[Level, ...]:

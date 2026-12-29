@@ -113,15 +113,19 @@ class CodexLevelTests(unittest.TestCase):
         self.assertEqual(LEVEL_SANDBOX[Level.READ], "read-only")
         self.assertEqual(LEVEL_SANDBOX[Level.RUN], "workspace-write")
 
-    def test_read_and_run_are_declared_on_linux_only(self):
-        # Verified on a real model (codex-cli 0.177.4, WSL, 2026-12-14).
-        self.assertEqual(CodexCliAdapter.VERIFIED_LEVELS, {"linux": (Level.READ, Level.RUN)})
+    def test_read_and_run_are_declared_on_linux_and_darwin(self):
+        # Verified on real models: Linux (codex-cli 0.177.4, WSL, 2026-12-14)
+        # and macOS (codex-cli 0.180.0, 2026-12-28).
+        self.assertEqual(CodexCliAdapter.VERIFIED_LEVELS, {
+            "linux": (Level.READ, Level.RUN),
+            "darwin": (Level.READ, Level.RUN),
+        })
         adapter = CodexCliAdapter(MISSING, wrapper=record_wrapper([]))
-        self.assertEqual(adapter.supported_levels("linux"), (Level.READ, Level.RUN))
-        self.assertEqual(adapter.capabilities("linux").levels, (Level.READ, Level.RUN))
-        for platform in ("win32", "darwin"):
-            self.assertEqual(adapter.supported_levels(platform), ())
-            self.assertEqual(adapter.capabilities(platform).levels, ())
+        for platform in ("linux", "darwin"):
+            self.assertEqual(adapter.supported_levels(platform), (Level.READ, Level.RUN))
+            self.assertEqual(adapter.capabilities(platform).levels, (Level.READ, Level.RUN))
+        self.assertEqual(adapter.supported_levels("win32"), ())
+        self.assertEqual(adapter.capabilities("win32").levels, ())
         # Without the test wrapper, native Windows never gets a level.
         plain = CodexCliAdapter(MISSING)
         self.assertEqual(plain.supported_levels("win32"), ())
@@ -429,6 +433,7 @@ class CodexRunTests(CodexRunCase):
     def test_without_bwrap_it_refuses(self):
         adapter = TestCodex(fake_command("fake_codex"))
         with mock.patch("crewdesk.adapters.codex_cli.platform_key", return_value="linux"), \
+                mock.patch("crewdesk.adapters.box.sys.platform", "linux"), \
                 mock.patch.object(box, "require_bwrap",
                                   side_effect=box.BoxUnavailable("no bwrap here")), \
                 mock.patch.dict(os.environ, {"CODEX_HOME": self.home}):
@@ -1271,12 +1276,18 @@ class CodexDarwinSeatbeltTests(TempDirTestCase):
                    {"VERIFIED_LEVELS": {"darwin": (Level.READ, Level.RUN)}})
         return cls(command or fake_command("fake_codex"))
 
-    def test_real_adapter_keeps_darwin_unverified_with_clear_note(self):
+    def test_real_adapter_declares_darwin_with_seatbelt_notes(self):
         adapter = CodexCliAdapter(MISSING)
-        self.assertEqual(adapter.VERIFIED_LEVELS, {"linux": (Level.READ, Level.RUN)})
-        self.assertEqual(adapter.supported_levels("darwin"), ())
+        self.assertEqual(adapter.VERIFIED_LEVELS, {
+            "linux": (Level.READ, Level.RUN),
+            "darwin": (Level.READ, Level.RUN),
+        })
+        self.assertEqual(adapter.supported_levels("darwin"), (Level.READ, Level.RUN))
+        self.assertEqual(adapter.supported_levels("win32"), ())
         notes = " ".join(adapter.notes("darwin"))
-        self.assertIn("no level of Codex CLI has been verified on darwin", notes)
+        self.assertIn("Seatbelt", notes)
+        self.assertIn("GIT_CONFIG_GLOBAL=/dev/null", notes)
+        self.assertNotIn("bubblewrap", notes)
 
     def test_darwin_levels_do_not_require_bwrap(self):
         adapter = self._darwin_adapter(["codex"])
@@ -1332,6 +1343,28 @@ class CodexDarwinSeatbeltTests(TempDirTestCase):
                                                      resume_session="0199-mac-1")))
             self.assertTrue(resumed[-1].text.endswith("(resumed)"))
             self.assertEqual(read_json(self.record)["sandbox"], "workspace-write")
+
+    def test_darwin_launch_sets_git_config_global_to_devnull(self):
+        adapter = self._darwin_adapter(["codex"])
+        turn = make_turn(self.workdir, level=Level.READ)
+        with mock.patch("crewdesk.adapters.codex_cli.platform_key", return_value="darwin"), \
+                mock.patch("crewdesk.adapters.cli.platform_key", return_value="darwin"), \
+                mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": "/Users/x/.gitconfig"},
+                                clear=False):
+            self.assertEqual(adapter.launch(turn, ["codex"]).env["GIT_CONFIG_GLOBAL"],
+                             "/dev/null")
+        with mock.patch("crewdesk.adapters.codex_cli.platform_key", return_value="darwin"), \
+                mock.patch("crewdesk.adapters.cli.platform_key", return_value="darwin"), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GIT_CONFIG_GLOBAL", None)
+            self.assertEqual(adapter.launch(turn, ["codex"]).env["GIT_CONFIG_GLOBAL"],
+                             "/dev/null")
+        linux_adapter = CodexCliAdapter(["codex"], wrapper=record_wrapper([]))
+        with mock.patch("crewdesk.adapters.codex_cli.platform_key", return_value="linux"), \
+                mock.patch("crewdesk.adapters.cli.platform_key", return_value="linux"), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GIT_CONFIG_GLOBAL", None)
+            self.assertNotIn("GIT_CONFIG_GLOBAL", linux_adapter.launch(turn, ["codex"]).env)
 
 
 

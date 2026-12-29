@@ -51,7 +51,7 @@ def pyproject():
 
 class VersionTest(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(crewdesk.__version__, "0.1.2")
+        self.assertEqual(crewdesk.__version__, "0.1.3")
 
     def test_version_option(self):
         out = io.StringIO()
@@ -64,7 +64,7 @@ class VersionTest(unittest.TestCase):
         done = subprocess.run([sys.executable, "-m", "crewdesk", "--version"], cwd=ROOT,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.decode().strip(), "crewdesk 0.1.2")
+        self.assertEqual(done.stdout.decode().strip(), "crewdesk 0.1.3")
 
     def test_main_works_as_an_entry_point(self):
         # A console script calls main() with no arguments.
@@ -1150,10 +1150,14 @@ class ShortcutTest(TempDirTestCase):
                 self.assertEqual(length, 40 + size * size * 4 + ((size + 31) // 32) * 4 * size)
             end = offset + length
         self.assertEqual(end, len(data))
+        self.assertTrue(os.path.isfile(shortcut.ICON_FILE))
+        self.assertEqual(data, read_bytes(shortcut.ICON_FILE))
         pixels = shortcut.icon_pixels(16)
         self.assertEqual(pixels[0][0][3], 0)  # the rounded corner is clear
-        self.assertEqual(pixels[8][8], (0x2F, 0x5D, 0x8A, 255))  # blue
-        self.assertEqual(pixels[6][5], (255, 255, 255, 255))  # a white dot
+        self.assertEqual(pixels[8][8], (0xF6, 0xA3, 0x2B, 255))  # orange center
+        self.assertEqual(pixels[3][8], (0x8B, 0x5E, 0xEC, 255))  # purple top arc
+        self.assertEqual(pixels[8][3], (0x48, 0x5B, 0xE6, 255))  # blue left arc
+        self.assertEqual(pixels[12][8], (0x6E, 0x82, 0xF5, 255))  # light blue bottom arc
 
 
 if __name__ == "__main__":

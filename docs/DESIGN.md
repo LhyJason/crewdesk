@@ -327,7 +327,7 @@ The adapters in 0.1.0:
 | codex-cli | Subscription (ChatGPT) or API key | `read`, `run` | `codex exec --json`; the whole CLI runs inside the bubblewrap box (as dsh), with only the project, `$CODEX_HOME` and its program files bound back; every run passes `--ignore-user-config`, `--ignore-rules` and `approval_policy="never"`; `read` is `--sandbox read-only` (commands run but cannot write), `run` is `workspace-write` with command network access off, and the box keeps `.git` read-only. `chat` and `edit` are not offered: there is no working switch that turns off its shell tool. Usage statistics, feedback uploads, OpenTelemetry export and the update check at start are turned off by default (six `-c` keys). It refuses to start when the project holds a `.codex` folder (except an empty one: Codex's sandbox makes empty `.codex`, `.agents` and `.aws` folders in the project while a command runs at the run level and leaves them when interrupted; CrewDesk removes only those new in the turn that are empty and not links, and an empty `.codex` found at the start, and only when no other Codex turn of CrewDesk runs in the project, see CLI-NOTES), and stops at any MCP tool call. The model list is first asked for the signed-in account with `codex debug models` (online), keeping only models with `visibility` `list`; when that fails, or gives back exactly the bundled catalog, it falls back to `codex debug models --bundled` (the catalog shipped in the program, no network), marked as not checked against the account; efforts are low, medium, high, xhigh |
 | openai-compatible | API key | `chat` | DeepSeek, Qwen, Kimi, Zhipu, Doubao and others share this adapter with different base URLs, model names and key variables; the key is read at each run. Such a member cannot read project files and gets no diffs automatically: it sees only the brief and the complete earlier replies the dispatcher names in `attach`. Measured against DeepSeek only |
 
-On native Windows the four CLI adapters declare no level; on macOS they declare none either (not verified).
+On native Windows the four CLI adapters declare no level; on macOS (verified on macOS 27.2 arm64), `agy-cli` (4 levels), `dsh-cli` (4 levels, inside CrewDesk's single-layer `sandbox-exec` Seatbelt box) and `codex-cli` (`read` and `run`, using Codex's own Seatbelt permissions profile with `GIT_CONFIG_GLOBAL=/dev/null`) declare levels, while `claude-cli` remains unverified.
 
 ## 8. Permissions and platforms
 
@@ -344,11 +344,11 @@ How far "read" reaches differs by tool (measured): claude's file tools reach onl
 
 Network at `run`: commands of claude, agy and codex cannot reach the network; dsh's can. Writing `.git` at `run`: only claude's commands can, so only claude can `git add` and `git commit` at `run`.
 
-**Platforms**: levels are measured and declared only on Linux / WSL2. Other platforms get levels only after they pass on the real tools.
+**Platforms**: levels are declared only on platforms where they were measured on the real tools (Linux / WSL2 for all four CLIs; macOS arm64 for `agy-cli`, `dsh-cli` and `codex-cli`).
 
 **Windows**: on native Windows neither Claude Code nor Antigravity has a command sandbox, so `run` cannot be offered safely, and CrewDesk's bubblewrap box exists only on Linux. The answer is simple: install and run CrewDesk inside WSL2 and open the page in a Windows browser (the Windows launcher in section 12 makes that a double-click). There is no automatic detection or switching. What native Windows could offer has not been measured; no level is declared there.
 
-**macOS**: the tools have the system's own sandbox, but nothing has been verified, so no level is declared.
+**macOS**: macOS Seatbelt (`sandbox-exec`) cannot be nested with real deny rules (an inner `sandbox-exec` exits 71). On macOS 27.2 arm64, `agy-cli` (all 4 levels, writing both the literal and resolved project paths for `/tmp` → `/private/tmp`), `dsh-cli` (all 4 levels, wrapped in CrewDesk's single-layer outer `sandbox-exec` box with `run` passing `--permission-mode danger-full-access` so `dsh` does not nest) and `codex-cli` (`read` and `run`, using Codex's native Seatbelt `[permissions]` profile with `/Users` and `/Volumes` denied, `.git` read-only, network off and `GIT_CONFIG_GLOBAL=/dev/null`) were verified on real tools. `claude-cli`, Intel Macs and real `openai-compatible` runs on macOS have not been verified yet.
 
 ## 9. Workspace safety: snapshots and undo
 
@@ -638,7 +638,7 @@ Goal: Windows users get CrewDesk with a double-click, no terminal. Members must 
 - Published on PyPI as `crewdesk`; installed and run with `pipx install crewdesk` or `uvx crewdesk`. The page and the Windows launcher are in the package.
 - No code signing, no automatic updates.
 - No vendor's CLI is bundled; users install and sign in to them themselves. `crewdesk check` checks for each member whether its tool is installed, signed in, and which levels it has.
-- Platforms: Linux and WSL2. On Windows, run it inside WSL2 (with the launcher opening the page on the Windows side); macOS is not verified.
+- Platforms: Linux / WSL2 and macOS arm64 (`agy-cli`, `dsh-cli`, `codex-cli`; `claude-cli` not yet verified on macOS). On Windows, run it inside WSL2 (with the launcher opening the page on the Windows side).
 
 ## 15. Status and what has been verified
 
@@ -651,7 +651,7 @@ As of these documents for 0.1.0:
 | openai-compatible | Measured against DeepSeek |
 | Dispatch loop, guards, snapshots and undo, message box and modes, project record | Covered by unit tests; complete runs with real members done many times on the page and the command line |
 | Members on native Windows | No level declared |
-| macOS | Not verified; no level declared |
+| macOS (arm64) | Verified on macOS 27.2 (arm64): `agy-cli` 1.6.4 (4 levels), `dsh-cli` 0.4.0-rc.1 (4 levels, outer Seatbelt box), `codex-cli` 0.180.0 (`read`/`run`, native Seatbelt + `GIT_CONFIG_GLOBAL=/dev/null`). `claude-cli`, Intel Macs and real `openai-compatible` runs on macOS are not yet verified |
 | Python versions | 3.10 or later required; the full test suite has been run on 3.10, 3.11 and 3.12 on WSL2 and on 3.12 on Windows (on 3.10 the six tests that read `pyproject.toml` are skipped, as `tomllib` arrived in 3.11) |
 | Recognising network errors | Only dsh's error was seen on a real outage; the rest is inferred from documentation |
 | Real output of each CLI when signed out or out of quota | Never met; the mapping is tested on fake CLIs only |

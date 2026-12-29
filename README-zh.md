@@ -4,7 +4,7 @@
 
 [English](README.md)
 
-> **0.1.2 是早期预览版。** 目前只在 Linux / WSL2 上验证过。会有不完善的地方；开始前请先看下面的"平台支持"和"安全、隐私与凭证"。
+> **0.1.3 是早期预览版。** 已在 Linux / WSL2 与 macOS（Apple Silicon，`agy-cli`、`dsh-cli`、`codex-cli`）上验证。会有不完善的地方；开始前请先看下面的"平台支持"和"安全、隐私与凭证"。
 
 ## 它是什么
 
@@ -15,21 +15,21 @@
 - **git 隐藏快照与逐步撤销。** 每个可能改文件的步骤前后，CrewDesk 把项目文件夹记进项目自己的 `.git`，放在隐藏的引用下（`refs/crewdesk/...`），不动你的分支、暂存区和提交。你可以看每一步改了什么，单独撤销一步，回到某一步之前，也可以撤销一次撤销。CrewDesk 从不替你提交或推送。
 - **项目记录与存原文。** 新任务开始时，调度者能看到同一个项目以往的任务做了什么。成员的完整回复（方案、规格）可以起个名字留下来，在以后的任务里原样附给成员。
 - **几种做法。** *普通*：调度者来定。*`@名字`*：消息直接交给那个成员，默认只读。*竞速*：两个以上成员从同一个起点各做一份，一个接一个做；另一个成员比较各份，你选一份（或都不要），选中的放回项目。*拆分*：调度者提出谁做哪一块（也可以你自己写），你批准后一块一块做。*辩论*：成员按正方、反方、中立只读地辩两轮，调度者给出结论。
-- **本机网页加命令行。** `crewdesk serve` 起一个只有本机能连的对话群风格网页：支持跟随系统/暗色/亮色切换、合并调度者气泡与详情折叠、吸顶待决定跳转条、快捷 `@成员` 芯片、改动和撤销、花费、留下的回复以及团队和设置。服务运行时若包被升级重装，网页和 Windows 启动器会提示先停旧服再重开；重复双击启动器会切回已有窗口。网页自己的文字有中文和英文，快照/撤销等记录提供中文双层说明（下方保留引擎原文）。`crewdesk run` 在终端里做同样的事。
+- **本机网页加命令行。** `crewdesk serve` 起一个只有本机能连的对话群风格网页：支持跟随系统/暗色/亮色切换、顶栏通知下拉弹层、2 行吸顶任务顶栏、精简侧栏任务卡片、去除界面裸 ID 与 JSON 键名、合并调度者气泡与详情折叠、吸顶待决定跳转条、快捷 `@成员` 芯片、改动和撤销、花费、留下的回复以及团队和设置。服务运行时若包被升级重装，网页和 Windows 启动器会提示先停旧服再重开；重复双击启动器会切回已有窗口。网页自己的文字有中文和英文，快照/撤销等记录提供中文双层说明（下方保留引擎原文）。`crewdesk run` 在终端里做同样的事。
 - **只用 Python 标准库。** 后端是纯 Python，没有第三方依赖；网页不需要构建。
 
 ## 平台支持
 
 - **Linux 和 WSL2：已验证。** CrewDesk 提供的每个权限档位都在 WSL2（Ubuntu 24.04）里用真实工具实测过。
 - **原生 Windows：请用 WSL2。** CrewDesk 本身能在原生 Windows 上启动，但那里各 CLI 适配器一个档位都不声明，这些成员干不了活。要用全部功能，请在 WSL2 里安装和运行；下面的桌面快捷方式可以从 Windows 打开它。
-- **macOS：未验证。** 各 CLI 适配器在 macOS 上不声明档位。
+- **macOS（arm64）：`agy-cli`、`dsh-cli`、`codex-cli` 已验证。** 在 macOS 27.2（Apple Silicon）上，`agy-cli`（4 档）、`dsh-cli`（4 档，走 CrewDesk 外置 Seatbelt `sandbox-exec` 盒子）和 `codex-cli`（`read`、`run`，走 Codex 原生 Seatbelt 权限配置）已通过真机冒烟。`claude-cli` 尚未在 macOS 上实测（在 `darwin` 上不声明档位）；Intel Mac 和 macOS 上的 `openai-compatible` 真实请求尚未实测。
 - **Python 3.10 或更高**（以安装包的声明为准）。全套自动测试在 Linux（WSL2，Ubuntu 24.04）上用 Python 3.10、3.11 和 3.12 都跑过，在 Windows 上用 Python 3.12 跑过。
 
 ## 开始之前
 
 - `git`。任务要求项目是 git 仓库；不是时 CrewDesk 会问要不要运行 `git init`。
 - 想当成员的各家官方 CLI，由你自己安装和登录（或者把 API key 放在环境变量里）。见下面的"成员与能力"。
-- `dsh-cli` 和 `codex-cli` 需要 `bubblewrap`（`bwrap`）：CrewDesk 把这两个工具整个关在自己的 bubblewrap 盒子里运行，没有它就拒绝运行（Debian 或 Ubuntu 上：`sudo apt install bubblewrap`）。
+- Linux / WSL2 上的 `dsh-cli` 和 `codex-cli` 需要 `bubblewrap`（`bwrap`）：CrewDesk 把这两个工具整个关在自己的 bubblewrap 盒子里运行，没有它就拒绝运行（Debian 或 Ubuntu 上：`sudo apt install bubblewrap`）。macOS 上 `dsh-cli` 走 CrewDesk 外置 Seatbelt（`sandbox-exec`）盒子，`codex-cli` 走 Codex 原生 Seatbelt 权限配置，不需要 `bwrap`。
 - DeepSeek Harness 需要 Node.js 24.9 或更高，key 放在 `DEEPSEEK_API_KEY`。
 - `claude-cli` 的 `run` 档会打开 Claude Code 自己的沙箱，沙箱不可用时这一步直接失败；Linux 上它需要什么，请看 Claude Code 的文档。
 
@@ -157,10 +157,10 @@ Windows 连着全隧道企业或校园 VPN 时 WSL 连不上网，见 [docs/TROU
 
 说明：
 
-- 档位是在 Claude Code 2.1.337、Antigravity CLI 1.5.25、DeepSeek Harness 0.2.2-rc.5、Codex CLI 0.177.4 上实测的；`openai-compatible` 只对照 DeepSeek 的 API 试过。别的版本行为可能不同。
-- 原生 Windows 上四个 CLI 适配器都不声明档位。
+- Linux / WSL2 的档位是在 Claude Code 2.1.337、Antigravity CLI 1.5.25、DeepSeek Harness 0.2.2-rc.5、Codex CLI 0.177.4 上实测的；macOS 27.2（arm64）的档位是在 Antigravity CLI 1.6.4（4 档）、DeepSeek Harness 0.4.0-rc.1（4 档）、Codex CLI 0.180.0（`read`、`run`）上实测的；`claude-cli` 尚未在 macOS 实测。`openai-compatible` 只在 WSL 上对照 DeepSeek 的 API 试过。别的版本行为可能不同。
+- 原生 Windows 上四个 CLI 适配器都不声明档位。macOS 上 `claude-cli` 暂不声明档位。
 - `codex-cli` 没有 `chat` 和 `edit` 档：找不到可用的办法关掉它的 shell 工具。
-- `dsh-cli` 和 `codex-cli` 永远在 CrewDesk 的 bubblewrap 盒子里运行：你自己的文件夹（家目录、`/mnt`、`/media` 等）除了项目和工具自己的状态文件夹都被隐藏，项目的 `.git` 只读。
+- `dsh-cli` 和 `codex-cli` 永远在沙箱盒子里运行：Linux / WSL2 上，CrewDesk 的 bubblewrap 盒子隐藏你自己的文件夹（家目录、`/mnt`、`/media` 等）只露出项目和工具自己的状态文件夹，项目的 `.git` 只读。macOS 上，`dsh-cli` 关在 CrewDesk 的单层 Seatbelt（`sandbox-exec`）盒子里（隐藏 `/Users` 和 `/Volumes`，`.git` 只读），`codex-cli` 使用 Codex 原生 Seatbelt 权限配置（禁读 `/Users` 和 `/Volumes`，`.git` 只读、断网、`GIT_CONFIG_GLOBAL=/dev/null`）。
 - `agy-cli` 读不了项目外的文件：无头模式下这种读取要批准，而这会让它的回合结束。
 - `openai-compatible` 成员没有工具，读不到项目。它只看得到派工说明，说明里可以有调度者附上的之前几步的回复全文。
 - 订阅计费的成员在美元预算里算 0；步数和 token 照常算。
