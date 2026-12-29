@@ -532,6 +532,11 @@ its own with `-Distro`.
   pipx uninstall crewdesk
   pipx install crewdesk
   ```
+- **Windows desktop shortcut still shows the old icon after `crewdesk install-shortcut`**:
+  Windows Explorer caches shortcut icons by file path (`%LOCALAPPDATA%\crewdesk\crewdesk.ico`).
+  Press F5 on the desktop; if it still shows the previous icon, restart *Windows Explorer* in
+  Task Manager to rebuild the icon cache. (If you also have an older `crewdesk (WSL).lnk`
+  pointing at a source checkout, make sure you are looking at `CrewDesk.lnk`.)
 
 ### `crewdesk check` says "signed in: NO" (the page says "Signed in: no")
 

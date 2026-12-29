@@ -61,7 +61,28 @@ python3 -m crewdesk --help   # 或者不安装，直接在源码目录里运行
 
 `pip install .` 在虚拟环境里也可以用。不在虚拟环境里时，如果系统 Python 被标记为外部管理（PEP 668，Ubuntu 24.04 就是这样），pip 会拒绝安装。
 
-升级或重装 CrewDesk 之前，请先停止正在运行的 CrewDesk 服务（网页侧栏点"停止服务"、双击 `Stop CrewDesk.lnk`，或在终端按 Ctrl-C），避免旧的服务进程在包文件替换后继续被复用。如果 `pipx` 报缺少 preinstall history，见 [docs/TROUBLESHOOTING-zh.md](docs/TROUBLESHOOTING-zh.md#升级或重装-crewdesk)。
+### 升级
+
+升级不会改动 `~/.crewdesk`（或 `$CREWDESK_HOME`）里的设置和任务记录。
+
+1. **先停止正在运行的 CrewDesk 服务**（网页侧栏点"停止服务"、双击 `Stop CrewDesk.lnk`，或在终端按 Ctrl-C），避免旧的服务进程在包文件替换后继续被复用。
+2. **升级安装包**（Windows 上在 WSL 终端里运行，Linux / macOS 在终端里运行）：
+
+   ```sh
+   pipx upgrade crewdesk
+   # 如果是用 uv 安装的：
+   uv tool upgrade crewdesk
+   ```
+
+   如果 `pipx` 报 `this record has no preinstall history`，改跑 `pipx uninstall crewdesk && pipx install crewdesk`（见 [docs/TROUBLESHOOTING-zh.md](docs/TROUBLESHOOTING-zh.md#升级或重装-crewdesk)）。
+3. **确认版本并刷新桌面快捷方式**（Windows / WSL2 用户）：
+
+   ```sh
+   crewdesk --version
+   crewdesk install-shortcut   # 仅 Windows / WSL2：顺便更新启动器和桌面图标
+   ```
+
+   如果桌面快捷方式仍显示旧图标，按 F5 刷新桌面或在任务管理器里重启"Windows 资源管理器"即可刷新图标缓存。
 
 ## 上手
 

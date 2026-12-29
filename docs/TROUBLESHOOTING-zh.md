@@ -425,6 +425,10 @@ pipx ensurepath
   pipx uninstall crewdesk
   pipx install crewdesk
   ```
+- **重跑 `crewdesk install-shortcut` 后 Windows 桌面快捷方式仍显示旧图标**：
+  Windows 资源管理器会按文件路径（`%LOCALAPPDATA%\crewdesk\crewdesk.ico`）缓存快捷方式图标。
+  按 F5 刷新桌面；如果仍未更新，在任务管理器里右键"Windows 资源管理器"选择"重新启动"即可刷新缓存。
+  （如果桌面上还留着指向源码目录的旧 `crewdesk (WSL).lnk`，请确认看的是 `CrewDesk.lnk`。）
 
 ### `crewdesk check` 显示 "signed in: NO"（网页上"已登录"为"否"）
 

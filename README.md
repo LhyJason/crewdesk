@@ -61,7 +61,28 @@ python3 -m crewdesk --help   # or run it straight from the source folder, nothin
 
 `pip install .` also works inside a virtual environment. Outside one, pip refuses to install into a system Python that is marked as externally managed (PEP 668), as on Ubuntu 24.04.
 
-Before upgrading or reinstalling CrewDesk, stop any running CrewDesk server first (*Stop the server* in the page, `Stop CrewDesk.lnk`, or Ctrl-C in the terminal) so an older running process is not reused against replaced package files. See [docs/TROUBLESHOOTING.md](https://github.com/LhyJason/crewdesk/blob/main/docs/TROUBLESHOOTING.md#upgrading-or-reinstalling-crewdesk) if `pipx` reports missing preinstall history.
+### Upgrade
+
+Upgrading keeps your settings and run records in `~/.crewdesk` (or `$CREWDESK_HOME`) untouched.
+
+1. **Stop any running CrewDesk server first** (*Stop the server* in the page's sidebar, `Stop CrewDesk.lnk`, or Ctrl-C in the terminal) so an older running process is not reused against replaced package files.
+2. **Upgrade the package** (inside WSL on Windows, or your terminal on Linux / macOS):
+
+   ```sh
+   pipx upgrade crewdesk
+   # or, if installed with uv:
+   uv tool upgrade crewdesk
+   ```
+
+   If `pipx` reports `this record has no preinstall history`, run `pipx uninstall crewdesk && pipx install crewdesk` instead (see [docs/TROUBLESHOOTING.md](https://github.com/LhyJason/crewdesk/blob/main/docs/TROUBLESHOOTING.md#upgrading-or-reinstalling-crewdesk)).
+3. **Check the version and refresh Windows shortcuts** (if you use the desktop shortcut):
+
+   ```sh
+   crewdesk --version
+   crewdesk install-shortcut   # Windows / WSL2 only: updates the launcher and icon
+   ```
+
+   If the desktop shortcut still shows an older icon, press F5 on the desktop or restart Windows Explorer to refresh its icon cache.
 
 ## Quick start
 
